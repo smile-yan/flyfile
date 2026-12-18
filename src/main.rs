@@ -16,6 +16,16 @@ use crate::server::AppState;
 use crate::supervisor::{Controller, run_supervisor};
 
 fn main() -> Result<()> {
+    // 内部自举的隧道看门狗子进程入口（不经过 clap 解析）
+    let mut raw_args = std::env::args();
+    if raw_args.nth(1).as_deref() == Some("__tunnel_watchdog") {
+        let port = raw_args
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .context("看门狗缺少有效端口号")?;
+        return tunnel::watchdog_main(port);
+    }
+
     let cli = Cli::parse();
     let files = cli::validate_files(&cli.files)?;
     let state = AppState {
@@ -63,6 +73,8 @@ fn main() -> Result<()> {
     }
     if initial_cfg.lan {
         println!("局域网分享: 已开启（监听 http://{ready_addr}）");
+    } else if initial_cfg.public {
+        println!("本地回环监听: http://{ready_addr}");
     }
     if initial_cfg.public {
         println!("公网分享: 已开启（Cloudflare 隧道建立后弹窗将显示公网二维码）");

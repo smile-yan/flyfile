@@ -1,12 +1,14 @@
+use std::io::{Read, Write};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
+const WATCHDOG_GRACE: Duration = Duration::from_secs(3);
 
 /// 公网隧道状态，供 GUI 线程低频轮询刷新
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,28 +22,29 @@ pub enum TunnelStatus {
 pub struct Tunnel {
     pub url: String,
     child: Child,
+    /// 看门狗 stdin 生命线写端：保持打开维持隧道；关闭（或父进程以任何方式退出）时看门狗自动回收 cloudflared
+    lifeline: Option<ChildStdin>,
 }
 
 impl Tunnel {
-    /// 通过 Cloudflare Quick Tunnel 将本地端口映射为公网 HTTPS 地址
+    /// 通过看门狗子进程启动 Cloudflare Quick Tunnel，将本地端口映射为公网 HTTPS 地址
     pub async fn start(local_port: u16) -> Result<Self> {
-        let mut cmd = Command::new("cloudflared");
-        cmd.arg("tunnel")
-            .arg("--url")
-            .arg(format!("http://127.0.0.1:{local_port}"))
-            .arg("--no-autoupdate")
+        let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("__tunnel_watchdog")
+            .arg(local_port.to_string())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
+        // 不设置 kill_on_drop(true)：直接强杀看门狗会跳过其对 cloudflared 的清理。
+        // 只要关闭 lifeline（stdin 写端），看门狗就会主动清理 cloudflared 后退出。
 
-        let mut child = cmd.spawn().context(
-            "未找到 cloudflared，请先执行 `brew install cloudflared` 安装后再使用 --tunnel",
-        )?;
+        let mut child = cmd.spawn().context("启动隧道看门狗进程失败")?;
+        let lifeline = child.stdin.take().context("无法创建隧道生命线")?;
+        let stdout = child.stdout.take().context("无法读取隧道 stdout")?;
+        let stderr = child.stderr.take().context("无法读取隧道 stderr")?;
 
-        let stdout = child.stdout.take().context("无法读取 cloudflared stdout")?;
-        let stderr = child.stderr.take().context("无法读取 cloudflared stderr")?;
-
-        // cloudflared 默认将访问链接输出到 stderr；同时排空两个管道避免缓冲区写满阻塞
+        // 看门狗将 cloudflared 的日志原样转发到 stderr/stdout
         let (tx, mut rx) = mpsc::channel::<String>(64);
         tokio::spawn(forward_lines(stdout, tx.clone()));
         tokio::spawn(forward_lines(stderr, tx));
@@ -52,7 +55,12 @@ impl Tunnel {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let _ = child.kill().await;
+                let mut tunnel = Self {
+                    url: String::new(),
+                    child,
+                    lifeline: Some(lifeline),
+                };
+                tunnel.close_lifeline_and_wait().await;
                 bail!(
                     "等待 Cloudflare 公网隧道超时（{} 秒）。最近输出：\n{}",
                     TUNNEL_TIMEOUT.as_secs(),
@@ -64,7 +72,11 @@ impl Tunnel {
                 Ok(Some(line)) => {
                     if let Some(url) = extract_public_url(&line) {
                         tokio::spawn(async move { while rx.recv().await.is_some() {} });
-                        return Ok(Self { url, child });
+                        return Ok(Self {
+                            url,
+                            child,
+                            lifeline: Some(lifeline),
+                        });
                     }
                     if recent_logs.len() >= 10 {
                         recent_logs.remove(0);
@@ -74,12 +86,17 @@ impl Tunnel {
                 Ok(None) => {
                     let status = child.wait().await.ok();
                     bail!(
-                        "cloudflared 进程意外退出 ({status:?})：\n{}",
+                        "隧道进程意外退出 ({status:?})：\n{}",
                         recent_logs.join("\n")
                     );
                 }
                 Err(_) => {
-                    let _ = child.kill().await;
+                    let mut tunnel = Self {
+                        url: String::new(),
+                        child,
+                        lifeline: Some(lifeline),
+                    };
+                    tunnel.close_lifeline_and_wait().await;
                     bail!(
                         "等待 Cloudflare 公网隧道超时（{} 秒）。最近输出：\n{}",
                         TUNNEL_TIMEOUT.as_secs(),
@@ -91,9 +108,124 @@ impl Tunnel {
     }
 
     pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.close_lifeline_and_wait().await;
     }
+
+    async fn close_lifeline_and_wait(&mut self) {
+        if let Some(mut stdin) = self.lifeline.take() {
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        }
+        if tokio::time::timeout(WATCHDOG_GRACE, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        // 若启动中途被取消（如用户关闭开关），丢弃 lifeline 触发看门狗自动回收 cloudflared
+        self.lifeline.take();
+    }
+}
+
+/// 看门狗子进程入口（通过隐藏参数 `__tunnel_watchdog <port>` 启动）
+///
+/// 负责拉起 cloudflared 并转发日志，同时监听自身 stdin：
+/// 一旦父进程关闭 stdin（正常停止）或因 Cmd+Q / exit(0) / SIGKILL / 崩溃退出，
+/// 操作系统都会关闭管道写端使 stdin 读到 EOF，看门狗随即终止 cloudflared 并退出。
+pub fn watchdog_main(local_port: u16) -> Result<()> {
+    let mut child = cloudflared_command()
+        .arg("tunnel")
+        .arg("--url")
+        .arg(format!("http://127.0.0.1:{local_port}"))
+        .arg("--no-autoupdate")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动 cloudflared 失败，请确认安装包完整或已安装 cloudflared（macOS 可执行 `brew install cloudflared`）")?;
+
+    let mut cf_stdout = child.stdout.take().context("无法读取 cloudflared stdout")?;
+    let mut cf_stderr = child.stderr.take().context("无法读取 cloudflared stderr")?;
+
+    let out_thread = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut cf_stdout, &mut std::io::stdout());
+        let _ = std::io::stdout().flush();
+    });
+    let err_thread = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut cf_stderr, &mut std::io::stderr());
+        let _ = std::io::stderr().flush();
+    });
+
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 256];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+
+    loop {
+        if eof_rx.try_recv().is_ok() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+    Ok(())
+}
+
+/// 构造 cloudflared 命令：优先使用随安装包内置的副本，找不到时回退到系统 PATH。
+///
+/// 查找顺序：
+/// 1. 当前可执行文件同目录（macOS `.app/Contents/MacOS/`、Windows 安装目录、便携压缩包）
+/// 2. `../libexec/flyfile/cloudflared` 与 `../lib/flyfile/cloudflared`（Linux 系统安装目录）
+/// 3. 系统 PATH 中的 `cloudflared`
+fn cloudflared_command() -> std::process::Command {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(path) = bundled_cloudflared_candidates(dir)
+            .into_iter()
+            .find(|p| p.is_file())
+    {
+        return std::process::Command::new(path);
+    }
+    std::process::Command::new("cloudflared")
+}
+
+fn bundled_cloudflared_candidates(exe_dir: &std::path::Path) -> [std::path::PathBuf; 3] {
+    let exe_name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    [
+        exe_dir.join(exe_name),
+        exe_dir.join("../libexec/flyfile").join(exe_name),
+        exe_dir.join("../lib/flyfile").join(exe_name),
+    ]
 }
 
 async fn forward_lines<R>(reader: R, tx: mpsc::Sender<String>)
@@ -151,7 +283,7 @@ pub async fn run_generation<F>(
             }
         },
         _ = stop_rx.changed() => {
-            // start_fut 被丢弃，内部 kill_on_drop(true) 会自动终止已拉起的 cloudflared
+            // start_fut 被丢弃，Tunnel 的 Drop 会关闭 lifeline，看门狗自动清理 cloudflared
             return;
         }
     };
@@ -170,6 +302,20 @@ pub async fn run_generation<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_cloudflared_lookup_order() {
+        let dir = std::path::Path::new("/opt/flyfile/bin");
+        let candidates = bundled_cloudflared_candidates(dir);
+        let exe_name = if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        };
+        assert_eq!(candidates[0], dir.join(exe_name));
+        assert!(candidates[1].ends_with(format!("libexec/flyfile/{exe_name}")));
+        assert!(candidates[2].ends_with(format!("lib/flyfile/{exe_name}")));
+    }
 
     #[test]
     fn extracts_url_from_cloudflared_banner() {
