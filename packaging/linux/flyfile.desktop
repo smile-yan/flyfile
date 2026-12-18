@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FlyFile
+GenericName=LAN File Sharing
+Comment=Share files over LAN or Cloudflare Tunnel with a QR code
+Exec=flyfile %F
+Icon=flyfile
+Terminal=false
+Categories=Utility;Network;FileTransfer;
+Keywords=qr;share;lan;file;transfer;tunnel;
+StartupWMClass=flyfile

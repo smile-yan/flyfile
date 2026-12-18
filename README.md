@@ -18,6 +18,32 @@
 - **大文件流式传输**：边读边发，不会将大文件一次性载入内存；自动处理中文文件名的下载编码。
 - **端口自动回退**：默认使用 `8080` 端口，若被占用则自动分配可用端口。
 
+## 下载与安装
+
+在 [GitHub Releases](https://github.com/smile-yan/flyfile/releases) 页面可下载各平台的安装包。**安装包已内置 `cloudflared`**，无需额外安装即可使用公网分享：
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| **macOS**（Apple Silicon / Intel 通用） | `FlyFile-<版本>-macos-universal.dmg` | 打开后将 `FlyFile.app` 拖入「应用程序」 |
+| | `flyfile-<版本>-macos-universal.tar.gz` | 命令行便携版，保持 `flyfile` 与 `cloudflared` 同目录 |
+| **Windows**（x86_64） | `FlyFile-<版本>-windows-x86_64-setup.exe` | 安装向导，支持开始菜单/桌面快捷方式、可选加入 `PATH` |
+| | `flyfile-<版本>-windows-x86_64.zip` | 免安装版，解压后运行 `flyfile.exe` |
+| **Linux**（x86_64） | `.deb` / `.rpm` | 分别适用于 Debian/Ubuntu 与 Fedora/RHEL/openSUSE |
+| | `flyfile-<版本>-linux-x86_64.tar.gz` | 通用便携版（需系统具备 GTK3 / OpenGL 运行库） |
+
+每个版本均附带 `SHA256SUMS.txt` 供校验文件完整性。
+
+> **macOS 首次运行提示**：当前安装包未使用 Apple 开发者证书公证。若系统提示“无法打开”或“已损坏”，请在终端执行：
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/FlyFile.app
+> ```
+> 若希望在终端直接使用 `flyfile` 命令，可建立软链接：
+> ```bash
+> sudo ln -sf /Applications/FlyFile.app/Contents/MacOS/flyfile /usr/local/bin/flyfile
+> ```
+>
+> **Windows SmartScreen 提示**：未签名程序可能触发 SmartScreen 拦截，点击「更多信息」→「仍要运行」即可。
+
 ## 构建
 
 需要安装 Rust 工具链（[rustup](https://rustup.rs/)）：
@@ -28,7 +54,7 @@ cargo build --release
 
 编译产物位于 `target/release/flyfile`。
 
-如需使用公网分享，还需安装 `cloudflared`：
+如需使用公网分享，还需安装 `cloudflared`（使用上方 Release 安装包则已内置，无需单独安装）：
 
 ```bash
 brew install cloudflared
@@ -69,3 +95,23 @@ cargo test
 cargo clippy
 cargo fmt
 ```
+
+## 发布新版本
+
+仓库配置了 GitHub Actions 发版流水线（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：
+
+1. 修改 `Cargo.toml` 中的 `version`（例如 `0.1.0`），提交并推送到 `main` 分支。
+2. 创建并推送与版本号一致的 `v*` 标签：
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+3. 流水线会自动执行代码格式检查、Clippy 与测试，随后在 macOS、Windows、Linux 三个平台并行构建安装包（自动下载并内置对应平台的 `cloudflared`），最后创建 GitHub Release 并上传全部安装包与 `SHA256SUMS.txt`。
+   - 若标签版本与 `Cargo.toml` 不一致，流水线会在准备阶段直接报错终止。
+   - 版本号包含 `-`（如 `0.2.0-rc.1`）时会自动标记为 Pre-release。
+4. **手动试跑**：也可在 GitHub 仓库的 **Actions → Release → Run workflow** 中手动触发。不填标签时仅构建并上传构建产物（Artifacts），不会发布 Release；填写已有标签（如 `v0.1.0`）则可补发或覆盖更新该 Release 的安装包。
+
+打包相关配置位于 `packaging/` 目录：
+- `macos/`：`Info.plist` 与 `build-dmg.sh`（生成通用二进制、ad-hoc 签名 `.app`、DMG 与便携压缩包，可在 macOS 本地直接运行）
+- `windows/`：`installer.iss`（Inno Setup 安装脚本）
+- `linux/`：`flyfile.desktop`（桌面入口）；`.deb` / `.rpm` 文件清单配置在 `Cargo.toml` 的 `[package.metadata.deb]` 与 `[package.metadata.generate-rpm]` 中

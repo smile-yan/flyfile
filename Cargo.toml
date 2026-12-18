@@ -3,6 +3,7 @@ name = "flyfile"
 version = "0.1.0"
 edition = "2024"
 description = "Share files over LAN with a QR code popup"
+repository = "https://github.com/smile-yan/flyfile"
 
 [dependencies]
 anyhow = "1.0"
@@ -23,3 +24,30 @@ tower = { version = "0.5", features = ["util"] }
 lto = true
 codegen-units = 1
 strip = true
+
+# Debian / Ubuntu 安装包配置（cargo deb）
+# 注意：cloudflared 由 CI 下载到 packaging/linux/cloudflared；放在 libexec 避免与系统 cloudflared 包冲突
+[package.metadata.deb]
+maintainer = "smile-yan"
+copyright = "2026 smile-yan"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/flyfile", "usr/bin/flyfile", "755"],
+    ["packaging/linux/cloudflared", "usr/libexec/flyfile/cloudflared", "755"],
+    ["packaging/linux/flyfile.desktop", "usr/share/applications/flyfile.desktop", "644"],
+    ["packaging/icon.png", "usr/share/icons/hicolor/512x512/apps/flyfile.png", "644"],
+    ["README.md", "usr/share/doc/flyfile/README.md", "644"],
+]
+
+# Fedora / RHEL / openSUSE 安装包配置（cargo generate-rpm）
+# 仓库暂未添加开源许可证，RPM 规范要求 License 字段，故标注为 UNLICENSED
+[package.metadata.generate-rpm]
+license = "UNLICENSED"
+assets = [
+    { source = "target/release/flyfile", dest = "/usr/bin/flyfile", mode = "755" },
+    { source = "packaging/linux/cloudflared", dest = "/usr/libexec/flyfile/cloudflared", mode = "755" },
+    { source = "packaging/linux/flyfile.desktop", dest = "/usr/share/applications/flyfile.desktop", mode = "644" },
+    { source = "packaging/icon.png", dest = "/usr/share/icons/hicolor/512x512/apps/flyfile.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/flyfile/README.md", mode = "644", doc = true },
+]

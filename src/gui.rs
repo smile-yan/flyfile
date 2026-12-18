@@ -15,11 +15,14 @@ enum ShareTab {
 }
 
 pub fn run(controller: Controller, state: AppState) -> Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon.png"))
+        .map_err(|err| anyhow!("加载应用图标失败: {err}"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FlyFile · 文件共享")
             .with_inner_size([440.0, 740.0])
-            .with_min_inner_size([360.0, 560.0]),
+            .with_min_inner_size([360.0, 560.0])
+            .with_icon(icon),
         ..Default::default()
     };
 

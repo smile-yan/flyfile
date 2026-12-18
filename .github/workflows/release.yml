@@ -1,0 +1,328 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布/补发的标签（如 v0.1.0，需与 Cargo.toml 版本一致；留空则仅构建产物不发布）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: 校验版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取并校验版本号
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          TAG=""
+          PUBLISH="false"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PUBLISH="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          fi
+
+          if [[ "${PUBLISH}" == "true" && "${TAG}" != "v${VERSION}" ]]; then
+            echo "::error::标签 ${TAG} 与 Cargo.toml 中的版本 v${VERSION} 不一致，请先更新 Cargo.toml 的 version 字段"
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "publish=${PUBLISH}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "版本: v${VERSION}，发布 Release: ${PUBLISH}，预发布: ${PRERELEASE}"
+
+  test:
+    name: 代码检查与测试
+    runs-on: ubuntu-22.04
+    needs: prepare
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Linux 图形库依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev \
+            libgl1-mesa-dev libxkbcommon-dev libssl-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查代码格式
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 静态检查
+        run: cargo clippy --locked --all-targets
+
+      - name: 运行测试
+        run: cargo test --locked
+
+  build-macos:
+    name: 打包 macOS（通用 DMG / tar.gz）
+    runs-on: macos-latest
+    needs: [prepare, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（Apple Silicon + Intel）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 构建通用二进制并生成 DMG 与 tar.gz
+        run: ./packaging/macos/build-dmg.sh "${{ needs.prepare.outputs.version }}" dist
+
+      - name: 上传 macOS 安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: 打包 Windows（安装程序 / zip）
+    runs-on: windows-latest
+    needs: [prepare, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 编译并准备内置 cloudflared
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path packaging\windows\stage, dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\flyfile.exe packaging\windows\stage\
+          curl.exe -fsSL --retry 3 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -o packaging\windows\stage\cloudflared.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 生成免安装 ZIP 与 Inno Setup 安装程序
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Compress-Archive `
+            -Path packaging\windows\stage\flyfile.exe, packaging\windows\stage\cloudflared.exe, README.md `
+            -DestinationPath "dist\flyfile-${env:VERSION}-windows-x86_64.zip" `
+            -Force
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "未找到 Inno Setup 编译器 ISCC.exe" }
+
+          $stage = Join-Path $pwd "packaging\windows\stage"
+          $outDir = Join-Path $pwd "dist"
+          & $iscc "/DMyAppVersion=$env:VERSION" "/DStageDir=$stage" "/DOutputDir=$outDir" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 上传 Windows 安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    name: 打包 Linux（deb / rpm / tar.gz）
+    runs-on: ubuntu-22.04
+    needs: [prepare, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Linux 图形库依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev \
+            libgl1-mesa-dev libxkbcommon-dev libssl-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 安装打包工具（cargo-deb / cargo-generate-rpm）
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: 编译并下载内置 cloudflared
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          curl -fsSL --retry 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+            -o packaging/linux/cloudflared
+          chmod 755 packaging/linux/cloudflared
+
+      - name: 生成 deb、rpm 与 tar.gz
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo deb --locked --no-strip --output dist/
+          cargo generate-rpm --output dist/
+
+          tar -czf "dist/flyfile-${VERSION}-linux-x86_64.tar.gz" \
+            -C target/release flyfile \
+            -C ../../packaging/linux cloudflared \
+            -C ../.. README.md
+
+      - name: 上传 Linux 安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: 汇总产物并发布 GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, build-macos, build-windows, build-linux]
+    steps:
+      - name: 下载全部平台安装包
+        uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 SHA256 校验文件
+        working-directory: dist
+        run: |
+          sha256sum ./* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 上传完整安装包归档（供手动触发下载）
+        uses: actions/upload-artifact@v4
+        with:
+          name: flyfile-${{ needs.prepare.outputs.version }}-packages
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 生成安装说明
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat > RELEASE_NOTES.md <<'EOF'
+          ## 安装说明
+
+          安装包已内置 `cloudflared`，下载安装后即可直接使用局域网分享与公网隧道分享。
+
+          ### macOS（Apple Silicon / Intel 通用）
+          - **图形界面（推荐）**：下载 `FlyFile-${VERSION}-macos-universal.dmg`，打开后将 **FlyFile.app** 拖入「应用程序」。
+            - 如需在终端使用 `flyfile` 命令，可执行：`sudo ln -sf /Applications/FlyFile.app/Contents/MacOS/flyfile /usr/local/bin/flyfile`
+          - **命令行便携版**：下载 `flyfile-${VERSION}-macos-universal.tar.gz`，解压后保持 `flyfile` 与 `cloudflared` 在同一目录即可运行。
+          - **未公证提示**：当前安装包未使用 Apple 开发者证书签名公证。若系统提示“无法打开”或“已损坏”，请在终端执行：
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/FlyFile.app
+            ```
+
+          ### Windows（x86_64）
+          - **安装程序（推荐）**：下载 `FlyFile-${VERSION}-windows-x86_64-setup.exe`，按向导安装（可选创建桌面快捷方式、加入系统 PATH）。
+          - **免安装版**：下载 `flyfile-${VERSION}-windows-x86_64.zip`，解压后运行 `flyfile.exe`（请保持 `cloudflared.exe` 在同目录）。
+          - **SmartScreen 提示**：未签名程序可能触发 Windows SmartScreen 拦截，点击「更多信息」→「仍要运行」即可。
+
+          ### Linux（x86_64）
+          - **Debian / Ubuntu**：下载 `.deb` 后执行 `sudo apt install ./flyfile_*_amd64.deb`（或 `sudo dpkg -i <文件>.deb`）。
+          - **Fedora / RHEL / openSUSE**：下载 `.rpm` 后执行 `sudo rpm -i flyfile-${VERSION}-1.x86_64.rpm`（或 `sudo dnf install ./<文件>.rpm`）。
+          - **通用便携版**：下载 `flyfile-${VERSION}-linux-x86_64.tar.gz`，解压后运行 `./flyfile`（需系统具备 GTK3 / OpenGL 运行库）。
+
+          ---
+
+          ## 更新内容
+          EOF
+          sed -i "s/\${VERSION}/${VERSION}/g" RELEASE_NOTES.md
+
+      - name: 创建或更新 GitHub Release
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，覆盖上传安装包..."
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            EXTRA_FLAGS=()
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" dist/* \
+              --title "FlyFile ${TAG}" \
+              --notes-file RELEASE_NOTES.md \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi

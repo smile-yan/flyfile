@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="72" y1="48" x2="440" y2="464" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="url(#bg)"/>
+  <rect x="52" y="52" width="408" height="408" rx="92" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+  <rect x="104" y="88" width="304" height="336" rx="44" fill="#FFFFFF"/>
+  <!-- 三个定位角 -->
+  <g fill="#0F172A">
+    <path fill-rule="evenodd" d="M160 128h48a16 16 0 0 1 16 16v48a16 16 0 0 1-16 16h-48a16 16 0 0 1-16-16v-48a16 16 0 0 1 16-16zm4 28a8 8 0 0 0-8 8v32a8 8 0 0 0 8 8h32a8 8 0 0 0 8-8v-32a8 8 0 0 0-8-8h-32zm8 16h16a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-16a4 4 0 0 1-4-4v-16a4 4 0 0 1 4-4z"/>
+    <path fill-rule="evenodd" d="M304 128h48a16 16 0 0 1 16 16v48a16 16 0 0 1-16 16h-48a16 16 0 0 1-16-16v-48a16 16 0 0 1 16-16zm4 28a8 8 0 0 0-8 8v32a8 8 0 0 0 8 8h32a8 8 0 0 0 8-8v-32a8 8 0 0 0-8-8h-32zm8 16h16a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-16a4 4 0 0 1-4-4v-16a4 4 0 0 1 4-4z"/>
+    <path fill-rule="evenodd" d="M160 272h48a16 16 0 0 1 16 16v48a16 16 0 0 1-16 16h-48a16 16 0 0 1-16-16v-48a16 16 0 0 1 16-16zm4 28a8 8 0 0 0-8 8v32a8 8 0 0 0 8 8h32a8 8 0 0 0 8-8v-32a8 8 0 0 0-8-8h-32zm8 16h16a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-16a4 4 0 0 1-4-4v-16a4 4 0 0 1 4-4z"/>
+  </g>
+  <!-- 数据模块与分享箭头 -->
+  <g fill="#2563EB">
+    <rect x="248" y="144" width="24" height="24" rx="5"/>
+    <rect x="248" y="184" width="24" height="24" rx="5"/>
+    <rect x="240" y="240" width="24" height="24" rx="5"/>
+    <rect x="288" y="240" width="24" height="24" rx="5"/>
+    <rect x="336" y="240" width="24" height="24" rx="5"/>
+    <rect x="256" y="352" width="24" height="24" rx="5"/>
+    <rect x="304" y="352" width="24" height="24" rx="5"/>
+  </g>
+  <path d="M320 304l36-36m0 0h-22m22 0v22" fill="none" stroke="#0F172A" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
