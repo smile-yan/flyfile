@@ -1,7 +1,8 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
+use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -38,33 +39,153 @@ const RFC5987_ENCODE_SET: &AsciiSet = &CONTROLS
 
 #[derive(Debug, Clone)]
 pub struct SharedFile {
+    pub id: u64,
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
     pub downloads: Arc<AtomicU64>,
 }
 
-#[derive(Debug, Clone)]
+impl SharedFile {
+    /// 校验共享路径并读取文件元数据（ID 在加入 AppState 时统一分配）
+    pub fn from_path(path: &FsPath) -> Result<Self> {
+        let metadata =
+            std::fs::metadata(path).with_context(|| format!("无法访问文件: {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("不支持共享目录或非普通文件: {}", path.display());
+        }
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("无法解析文件路径: {}", path.display()))?;
+        let name = canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+
+        Ok(Self {
+            id: 0,
+            path: canonical,
+            name,
+            size: metadata.len(),
+            downloads: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// 同名文件冲突时用于区分的上级目录名
+    pub fn parent_label(&self) -> Option<String> {
+        self.path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// 批量添加文件的结果统计
+#[derive(Debug, Default)]
+pub struct AddFilesOutcome {
+    pub added: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AppState {
-    pub files: Arc<Vec<SharedFile>>,
+    inner: Arc<RwLock<SharedFiles>>,
+}
+
+#[derive(Debug, Default)]
+struct SharedFiles {
+    next_id: u64,
+    files: Vec<SharedFile>,
+}
+
+impl AppState {
+    pub fn new(mut files: Vec<SharedFile>) -> Self {
+        for (idx, file) in files.iter_mut().enumerate() {
+            file.id = idx as u64;
+        }
+        Self {
+            inner: Arc::new(RwLock::new(SharedFiles {
+                next_id: files.len() as u64,
+                files,
+            })),
+        }
+    }
+
+    /// 获取当前文件列表快照（浅克隆，避免流式传输期间持有读锁）
+    pub fn snapshot(&self) -> Vec<SharedFile> {
+        self.inner
+            .read()
+            .map(|guard| guard.files.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn get(&self, id: u64) -> Option<SharedFile> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|guard| guard.files.iter().find(|f| f.id == id).cloned())
+    }
+
+    /// 批量添加文件：按规范化路径去重，保留已有文件的下载计数
+    pub fn add_paths(&self, paths: &[PathBuf]) -> AddFilesOutcome {
+        let mut outcome = AddFilesOutcome::default();
+        let mut candidates = Vec::new();
+        for path in paths {
+            match SharedFile::from_path(path) {
+                Ok(file) => candidates.push(file),
+                Err(err) => outcome.errors.push(format!("{err:#}")),
+            }
+        }
+        if candidates.is_empty() {
+            return outcome;
+        }
+
+        if let Ok(mut guard) = self.inner.write() {
+            for mut file in candidates {
+                if guard.files.iter().any(|f| f.path == file.path) {
+                    outcome.skipped += 1;
+                    continue;
+                }
+                file.id = guard.next_id;
+                guard.next_id += 1;
+                guard.files.push(file);
+                outcome.added += 1;
+            }
+        } else {
+            outcome.errors.push("文件列表锁已损坏".to_string());
+        }
+        outcome
+    }
+
+    /// 按 ID 移除文件，不影响其他文件的下载链接
+    pub fn remove(&self, id: u64) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            let before = guard.files.len();
+            guard.files.retain(|f| f.id != id);
+            return guard.files.len() != before;
+        }
+        false
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
-        .route("/download/{index}", get(download_handler))
+        .route("/download/{id}", get(download_handler))
         .with_state(state)
 }
 
 async fn index_handler(State(state): State<AppState>) -> Html<String> {
-    Html(render_index_page(&state.files))
+    Html(render_index_page(&state.snapshot()))
 }
 
 async fn download_handler(
     State(state): State<AppState>,
-    Path(index): Path<usize>,
+    Path(id): Path<u64>,
 ) -> Result<Response, StatusCode> {
-    let file = state.files.get(index).ok_or(StatusCode::NOT_FOUND)?;
+    let file = state.get(id).ok_or(StatusCode::NOT_FOUND)?;
 
     let tokio_file = tokio::fs::File::open(&file.path)
         .await
@@ -145,10 +266,22 @@ fn escape_html(input: &str) -> String {
 }
 
 fn render_index_page(files: &[SharedFile]) -> String {
+    // 空列表时让手机页定时刷新，电脑端添加文件后无需手动刷新即可看到列表
+    let refresh_meta = if files.is_empty() {
+        "<meta http-equiv=\"refresh\" content=\"3\">"
+    } else {
+        ""
+    };
+
     let mut items = String::new();
-    for (idx, file) in files.iter().enumerate() {
+    for file in files {
         let name = escape_html(&file.name);
-        let size = human_size(file.size);
+        let mut size = human_size(file.size);
+        if files.iter().filter(|f| f.name == file.name).count() > 1
+            && let Some(parent) = file.parent_label()
+        {
+            size.push_str(&format!(" · 来自 {}", escape_html(&parent)));
+        }
         items.push_str(&format!(
             r#"<li class="file-card">
   <div class="file-icon" aria-hidden="true">
@@ -158,13 +291,30 @@ fn render_index_page(files: &[SharedFile]) -> String {
     <div class="file-name">{name}</div>
     <div class="file-size">{size}</div>
   </div>
-  <a class="download-btn" href="/download/{idx}" download="{name}">
+  <a class="download-btn" href="/download/{id}" download="{name}">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
     下载
   </a>
-</li>"#
+</li>"#,
+            id = file.id,
         ));
     }
+
+    let (subtitle, content) = if files.is_empty() {
+        (
+            "等待分享者添加文件".to_string(),
+            r#"<div class="empty-card">
+    <p class="empty-title">暂未选择共享文件</p>
+    <p class="empty-hint">请在电脑端的 FlyFile 窗口中选择文件<br>本页面将每 3 秒自动刷新</p>
+  </div>"#
+                .to_string(),
+        )
+    } else {
+        (
+            format!("共 {} 个文件 · 点击按钮即可下载", files.len()),
+            format!("<ul>\n{items}\n  </ul>"),
+        )
+    };
 
     format!(
         r#"<!DOCTYPE html>
@@ -172,6 +322,7 @@ fn render_index_page(files: &[SharedFile]) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+{refresh_meta}
 <title>FlyFile · 文件下载</title>
 <style>
   :root {{
@@ -248,6 +399,15 @@ fn render_index_page(files: &[SharedFile]) -> String {
   }}
   .download-btn:active {{ background: var(--accent-pressed); }}
   .download-btn svg {{ width: 16px; height: 16px; }}
+  .empty-card {{
+    background: var(--card);
+    border: 1px dashed var(--border);
+    border-radius: 14px;
+    padding: 36px 20px;
+    text-align: center;
+  }}
+  .empty-title {{ font-size: 15px; font-weight: 500; margin: 0 0 8px; }}
+  .empty-hint {{ font-size: 13px; color: var(--muted); margin: 0; line-height: 1.6; }}
   footer {{ text-align: center; margin-top: 24px; font-size: 12px; color: var(--muted); }}
 </style>
 </head>
@@ -257,17 +417,14 @@ fn render_index_page(files: &[SharedFile]) -> String {
     <div class="logo">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m8 17 4 4 4-4"/></svg>
     </div>
-    <h1>FlyFile 局域网共享</h1>
-    <p class="subtitle">共 {count} 个文件 · 数据仅在当前局域网内直接传输</p>
+    <h1>FlyFile 文件共享</h1>
+    <p class="subtitle">{subtitle}</p>
   </header>
-  <ul>
-    {items}
-  </ul>
+  {content}
   <footer>由 FlyFile 提供支持 · 下载完成后可在电脑端关闭窗口停止共享</footer>
 </main>
 </body>
 </html>"#,
-        count = files.len(),
     )
 }
 
@@ -277,21 +434,35 @@ mod tests {
     use axum::body::to_bytes;
     use tower::ServiceExt;
 
-    fn test_state() -> (AppState, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("flyfile-server-test-{}", std::process::id()));
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flyfile-server-test-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_state() -> (AppState, PathBuf) {
+        let dir = test_dir("single");
         let path = dir.join("中文 文件.txt");
         std::fs::write(&path, b"flyfile-payload").unwrap();
-        let size = std::fs::metadata(&path).unwrap().len();
-        let state = AppState {
-            files: Arc::new(vec![SharedFile {
-                path: path.clone(),
-                name: "中文 文件.txt".into(),
-                size,
-                downloads: Arc::new(AtomicU64::new(0)),
-            }]),
-        };
+        let state = AppState::new(vec![SharedFile::from_path(&path).unwrap()]);
         (state, dir)
+    }
+
+    async fn get_body(app: &Router, uri: &str) -> (StatusCode, String) {
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
     #[test]
@@ -307,27 +478,12 @@ mod tests {
     #[tokio::test]
     async fn serves_index_and_streams_download_with_headers() {
         let (state, dir) = test_state();
-        let counter = state.files[0].downloads.clone();
-        let app = build_router(state);
+        let counter = state.get(0).unwrap().downloads;
+        let app = build_router(state.clone());
 
-        let res = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let html = String::from_utf8(
-            to_bytes(res.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
+        let (status, html) = get_body(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("http-equiv=\"refresh\""));
         assert!(html.contains("中文 文件.txt"));
         assert!(html.contains("/download/0"));
 
@@ -355,16 +511,71 @@ mod tests {
         assert_eq!(&bytes[..], b"flyfile-payload");
         assert_eq!(counter.load(Ordering::Relaxed), 1);
 
-        let res = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/download/99")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // 移除唯一文件后回到空状态，手机页开启自动刷新
+        assert!(state.remove(0));
+        let (status, html) = get_body(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("http-equiv=\"refresh\" content=\"3\""));
+        assert!(html.contains("暂未选择共享文件"));
+
+        let (status, _) = get_body(&app, "/download/99").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_dedup_and_remove_keep_stable_download_ids() {
+        let dir = test_dir("multi");
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("report.txt");
+        let file_b = dir_b.join("report.txt");
+        std::fs::write(&file_a, b"from-a").unwrap();
+        std::fs::write(&file_b, b"from-b").unwrap();
+
+        let state = AppState::new(Vec::new());
+        let app = build_router(state.clone());
+
+        let outcome = state.add_paths(&[
+            file_a.clone(),
+            file_b.clone(),
+            file_a.clone(),
+            dir_a.clone(),
+        ]);
+        assert_eq!(outcome.added, 2);
+        assert_eq!(outcome.skipped, 1);
+        assert_eq!(outcome.errors.len(), 1);
+
+        let files = state.snapshot();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].id, 0);
+        assert_eq!(files[1].id, 1);
+
+        let (_, html) = get_body(&app, "/").await;
+        assert!(html.contains("/download/0"));
+        assert!(html.contains("/download/1"));
+        assert!(html.contains("来自 a"));
+        assert!(html.contains("来自 b"));
+
+        // 移除靠前的文件后，其余文件的下载 ID 不发生偏移
+        assert!(state.remove(0));
+        assert!(!state.remove(0));
+        let (status, _) = get_body(&app, "/download/0").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = get_body(&app, "/download/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "from-b");
+
+        // 重新添加同一路径会分配新 ID，不覆盖已有计数
+        let outcome = state.add_paths(std::slice::from_ref(&file_a));
+        assert_eq!(outcome.added, 1);
+        assert_eq!(state.get(2).unwrap().name, "report.txt");
+        let (status, body) = get_body(&app, "/download/2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "from-a");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

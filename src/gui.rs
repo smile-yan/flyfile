@@ -44,12 +44,16 @@ struct FlyFileApp {
     qr_texture: Option<TextureHandle>,
     qr_url: Option<String>,
     copied_key: Option<(&'static str, Instant)>,
+    frames_rendered: u32,
+    auto_pick_pending: bool,
+    notice: Option<(String, bool, Instant)>,
 }
 
 impl FlyFileApp {
     fn new(cc: &eframe::CreationContext<'_>, controller: Controller, state: AppState) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
         let cfg = controller.config();
+        let auto_pick_pending = state.snapshot().is_empty();
         Self {
             controller,
             state,
@@ -62,7 +66,48 @@ impl FlyFileApp {
             qr_texture: None,
             qr_url: None,
             copied_key: None,
+            frames_rendered: 0,
+            auto_pick_pending,
+            notice: None,
         }
+    }
+
+    /// 调起系统原生多选文件框（在 egui 主线程中以模态方式运行）
+    fn pick_files(&mut self) {
+        let paths = rfd::FileDialog::new()
+            .set_title("选择要分享的文件（可多选）")
+            .pick_files();
+        if let Some(paths) = paths {
+            self.add_paths(&paths);
+        }
+    }
+
+    fn add_paths(&mut self, paths: &[std::path::PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let outcome = self.state.add_paths(paths);
+        let mut parts = Vec::new();
+        if outcome.added > 0 {
+            parts.push(format!("已添加 {} 个文件", outcome.added));
+        }
+        if outcome.skipped > 0 {
+            parts.push(format!("跳过 {} 个重复文件", outcome.skipped));
+        }
+        if !outcome.errors.is_empty() {
+            parts.push(format!("{} 个无效项未添加", outcome.errors.len()));
+        }
+
+        let is_error = outcome.added == 0 && !outcome.errors.is_empty();
+        let mut message = if parts.is_empty() {
+            "未添加任何文件".to_string()
+        } else {
+            parts.join("，")
+        };
+        if let Some(first) = outcome.errors.first() {
+            message.push_str(&format!("：{first}"));
+        }
+        self.notice = Some((message, is_error, Instant::now()));
     }
 
     fn sync_qr(&mut self, ctx: &egui::Context, url: Option<&str>) {
@@ -137,6 +182,59 @@ impl FlyFileApp {
             ui.allocate_space(egui::vec2(1.0, 20.0));
         });
     }
+
+    fn picker_card(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(16.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::symmetric(16, 24))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("选择要分享的文件").size(17.0).strong());
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("支持同时选择多个文件\n也可以直接将文件拖入窗口任意位置")
+                            .size(12.5)
+                            .weak(),
+                    );
+                    ui.add_space(16.0);
+                    if ui
+                        .add_sized(
+                            [210.0, 38.0],
+                            egui::Button::new(
+                                RichText::new("选择文件（可多选）")
+                                    .size(14.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        self.pick_files();
+                    }
+                    ui.add_space(8.0);
+                });
+            });
+    }
+
+    fn notice_banner(&mut self, ui: &mut egui::Ui) {
+        let active = self.notice.as_ref().and_then(|(msg, is_error, at)| {
+            (at.elapsed() < Duration::from_secs(5)).then(|| (msg.clone(), *is_error))
+        });
+        if self.notice.is_some() && active.is_none() {
+            self.notice = None;
+        }
+        if let Some((msg, is_error)) = active {
+            let color = if is_error {
+                ui.visuals().error_fg_color
+            } else {
+                ui.visuals().hyperlink_color
+            };
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg).size(12.0).color(color));
+        }
+    }
 }
 
 impl eframe::App for FlyFileApp {
@@ -144,8 +242,33 @@ impl eframe::App for FlyFileApp {
         // 低频刷新以响应开关状态、隧道状态、下载计数与“已复制”提示
         ctx.request_repaint_after(Duration::from_millis(400));
 
+        // 处理拖入窗口的文件
+        let (hovering_files, dropped_paths, dropped_count) = ctx.input(|i| {
+            let dropped: Vec<std::path::PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            (
+                !i.raw.hovered_files.is_empty(),
+                dropped,
+                i.raw.dropped_files.len(),
+            )
+        });
+        if !dropped_paths.is_empty() {
+            self.add_paths(&dropped_paths);
+        } else if dropped_count > 0 {
+            self.notice = Some((
+                "仅支持拖入本地文件，请点击按钮从系统文件框中选择".to_string(),
+                true,
+                Instant::now(),
+            ));
+        }
+
         let cfg = self.controller.config();
         let status = self.controller.status();
+        let files = self.state.snapshot();
 
         // 公网隧道首次就绪且用户未手动切换过时，自动切到公网二维码
         if !self.user_picked_tab
@@ -221,153 +344,184 @@ impl eframe::App for FlyFileApp {
                     });
                 });
 
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.selected_tab == ShareTab::Lan, "局域网二维码")
-                        .clicked()
-                    {
-                        self.selected_tab = ShareTab::Lan;
-                        self.user_picked_tab = true;
-                    }
-                    ui.add_space(8.0);
-                    if ui
-                        .selectable_label(self.selected_tab == ShareTab::Public, "公网二维码")
-                        .clicked()
-                    {
-                        self.selected_tab = ShareTab::Public;
-                        self.user_picked_tab = true;
-                    }
-                });
-            });
-            ui.add_space(8.0);
+            if files.is_empty() {
+                self.sync_qr(ctx, None);
+                self.picker_card(ui);
+                self.notice_banner(ui);
 
-            match self.selected_tab {
-                ShareTab::Lan => {
-                    if cfg.lan && status.lan_active {
-                        if let Some(url) = status.lan_url.as_deref() {
-                            self.sync_qr(ctx, Some(url));
-                            self.link_row(ui, "lan", "链接", url);
-                            ui.add_space(10.0);
-                            self.qr_panel(ui, 210.0);
-                        }
-                    } else if cfg.lan {
-                        self.sync_qr(ctx, None);
-                        self.placeholder(ui, "正在启动局域网服务...", "正在绑定监听端口", None);
-                    } else {
-                        self.sync_qr(ctx, None);
-                        self.placeholder(
-                            ui,
-                            "局域网分享已关闭",
-                            "开启后，同一 Wi-Fi 下的手机可直接高速下载",
-                            Some(("开启局域网分享", |c| c.set_lan(true))),
-                        );
-                    }
+                if let Some(err) = &status.listen_error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("监听错误: {err}"))
+                            .size(11.5)
+                            .color(ui.visuals().error_fg_color),
+                    );
                 }
-                ShareTab::Public => match &status.public {
-                    TunnelStatus::Ready(url) => {
-                        self.sync_qr(ctx, Some(url));
-                        self.link_row(ui, "public", "公网", url);
-                        ui.add_space(10.0);
-                        self.qr_panel(ui, 210.0);
-                    }
-                    TunnelStatus::Starting => {
-                        self.sync_qr(ctx, None);
-                        ui.add_space(36.0);
-                        ui.vertical_centered(|ui| {
-                            ui.spinner();
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("正在建立 Cloudflare 公网隧道...")
-                                    .size(15.0)
-                                    .strong(),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("通常需要 5~15 秒，就绪后自动生成公网二维码")
-                                    .size(12.0)
-                                    .weak(),
-                            );
-                        });
-                        ui.add_space(36.0);
-                    }
-                    TunnelStatus::Failed(err) => {
-                        self.sync_qr(ctx, None);
-                        ui.add_space(12.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("公网隧道建立失败").size(15.0).strong());
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(err)
-                                    .size(11.5)
-                                    .color(ui.visuals().error_fg_color),
-                            );
-                            ui.add_space(12.0);
-                            if ui.button("重试公网连接").clicked() {
-                                self.controller.retry_public();
+
+                // 弹性占位将底部按钮推到窗口底部，与分享中的布局保持一致
+                let remaining = (ui.available_height() - 52.0).max(0.0);
+                ui.allocate_space(egui::vec2(1.0, remaining));
+            } else {
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.selected_tab == ShareTab::Lan, "局域网二维码")
+                            .clicked()
+                        {
+                            self.selected_tab = ShareTab::Lan;
+                            self.user_picked_tab = true;
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .selectable_label(self.selected_tab == ShareTab::Public, "公网二维码")
+                            .clicked()
+                        {
+                            self.selected_tab = ShareTab::Public;
+                            self.user_picked_tab = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                match self.selected_tab {
+                    ShareTab::Lan => {
+                        if cfg.lan && status.lan_active {
+                            if let Some(url) = status.lan_url.as_deref() {
+                                self.sync_qr(ctx, Some(url));
+                                self.link_row(ui, "lan", "链接", url);
+                                ui.add_space(10.0);
+                                self.qr_panel(ui, 190.0);
                             }
-                        });
-                        ui.add_space(12.0);
+                        } else if cfg.lan {
+                            self.sync_qr(ctx, None);
+                            self.placeholder(ui, "正在启动局域网服务...", "正在绑定监听端口", None);
+                        } else {
+                            self.sync_qr(ctx, None);
+                            self.placeholder(
+                                ui,
+                                "局域网分享已关闭",
+                                "开启后，同一 Wi-Fi 下的手机可直接高速下载",
+                                Some(("开启局域网分享", |c| c.set_lan(true))),
+                            );
+                        }
                     }
-                    TunnelStatus::Disabled => {
-                        self.sync_qr(ctx, None);
-                        self.placeholder(
-                            ui,
-                            "公网分享已关闭",
-                            "开启后生成公网 HTTPS 链接，无需同一 Wi-Fi，5G 也能下载",
-                            Some(("开启公网分享", |c| c.set_public(true))),
-                        );
-                    }
-                },
-            }
+                    ShareTab::Public => match &status.public {
+                        TunnelStatus::Ready(url) => {
+                            self.sync_qr(ctx, Some(url));
+                            self.link_row(ui, "public", "公网", url);
+                            ui.add_space(10.0);
+                            self.qr_panel(ui, 190.0);
+                        }
+                        TunnelStatus::Starting => {
+                            self.sync_qr(ctx, None);
+                            ui.add_space(28.0);
+                            ui.vertical_centered(|ui| {
+                                ui.spinner();
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("正在建立 Cloudflare 公网隧道...")
+                                        .size(15.0)
+                                        .strong(),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("通常需要 5~15 秒，就绪后自动生成公网二维码")
+                                        .size(12.0)
+                                        .weak(),
+                                );
+                            });
+                            ui.add_space(28.0);
+                        }
+                        TunnelStatus::Failed(err) => {
+                            self.sync_qr(ctx, None);
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("公网隧道建立失败").size(15.0).strong());
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.5)
+                                        .color(ui.visuals().error_fg_color),
+                                );
+                                ui.add_space(12.0);
+                                if ui.button("重试公网连接").clicked() {
+                                    self.controller.retry_public();
+                                }
+                            });
+                            ui.add_space(12.0);
+                        }
+                        TunnelStatus::Disabled => {
+                            self.sync_qr(ctx, None);
+                            self.placeholder(
+                                ui,
+                                "公网分享已关闭",
+                                "开启后生成公网 HTTPS 链接，无需同一 Wi-Fi，5G 也能下载",
+                                Some(("开启公网分享", |c| c.set_public(true))),
+                            );
+                        }
+                    },
+                }
 
-            if let Some(err) = &status.listen_error {
+                if let Some(err) = &status.listen_error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("监听错误: {err}"))
+                            .size(11.5)
+                            .color(ui.visuals().error_fg_color),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("监听错误: {err}"))
-                        .size(11.5)
-                        .color(ui.visuals().error_fg_color),
-                );
-            }
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+                let total_size: u64 = files.iter().map(|f| f.size).sum();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "共享文件（{} 个，共 {}）",
+                            files.len(),
+                            human_size(total_size)
+                        ))
+                        .strong()
+                        .size(14.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("＋ 添加文件").clicked() {
+                            self.pick_files();
+                        }
+                    });
+                });
+                self.notice_banner(ui);
+                ui.add_space(4.0);
 
-            let total_size: u64 = self.state.files.iter().map(|f| f.size).sum();
-            ui.label(
-                RichText::new(format!(
-                    "共享文件（{} 个，共 {}）",
-                    self.state.files.len(),
-                    human_size(total_size)
-                ))
-                .strong()
-                .size(14.0),
-            );
-            ui.add_space(4.0);
+                let bottom_height = 52.0;
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - bottom_height).max(50.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut remove_id = None;
+                        for file in &files {
+                            let count = file.downloads.load(Ordering::Relaxed);
+                            let has_same_name =
+                                files.iter().filter(|f| f.name == file.name).count() > 1;
+                            let mut meta = human_size(file.size);
+                            if has_same_name && let Some(parent) = file.parent_label() {
+                                meta.push_str(&format!(" · 来自 {parent}"));
+                            }
 
-            let bottom_height = 52.0;
-            egui::ScrollArea::vertical()
-                .max_height((ui.available_height() - bottom_height).max(50.0))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for file in self.state.files.iter() {
-                        let count = file.downloads.load(Ordering::Relaxed);
-                        egui::Frame::group(ui.style())
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(&file.name).size(14.0).strong());
-                                        ui.label(
-                                            RichText::new(human_size(file.size)).size(12.0).weak(),
-                                        );
-                                    });
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if ui.small_button("移除").clicked() {
+                                                remove_id = Some(file.id);
+                                            }
+                                            ui.add_space(4.0);
                                             let status = if count > 0 {
                                                 RichText::new(format!("已下载 {count} 次"))
                                                     .size(12.0)
@@ -376,20 +530,45 @@ impl eframe::App for FlyFileApp {
                                                 RichText::new("待下载").size(12.0).weak()
                                             };
                                             ui.label(status);
+                                            ui.add_space(8.0);
+
+                                            let remaining = ui.available_width();
+                                            ui.allocate_ui(egui::vec2(remaining, 0.0), |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&file.name)
+                                                                .size(14.0)
+                                                                .strong(),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(file.path.display().to_string());
+                                                    ui.label(RichText::new(meta).size(12.0).weak());
+                                                });
+                                            });
                                         },
                                     );
                                 });
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(id) = remove_id {
+                            self.state.remove(id);
+                        }
+                    });
+            }
 
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
+                let quit_label = if files.is_empty() {
+                    "退出"
+                } else {
+                    "停止共享并退出"
+                };
                 if ui
                     .add_sized(
                         [ui.available_width() - 24.0, 34.0],
-                        egui::Button::new(RichText::new("停止共享并退出").size(14.0)),
+                        egui::Button::new(RichText::new(quit_label).size(14.0)),
                     )
                     .clicked()
                 {
@@ -397,6 +576,57 @@ impl eframe::App for FlyFileApp {
                 }
             });
         });
+
+        // 文件拖入悬停时显示高亮遮罩提示
+        if hovering_files {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("flyfile-drop-overlay"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 150),
+                    );
+                    let box_rect = egui::Rect::from_center_size(
+                        screen.center(),
+                        egui::vec2((screen.width() - 48.0).max(200.0), 140.0),
+                    );
+                    ui.painter().rect_filled(
+                        box_rect,
+                        14.0,
+                        Color32::from_rgba_unmultiplied(30, 41, 59, 245),
+                    );
+                    ui.painter().rect_stroke(
+                        box_rect,
+                        14.0,
+                        egui::Stroke::new(2.0_f32, Color32::from_rgb(96, 165, 250)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(box_rect).layout(
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        ),
+                        |ui| {
+                            ui.label(
+                                RichText::new("松开鼠标，添加文件到共享列表")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        },
+                    );
+                });
+        }
+
+        // 首帧先渲染主窗口，第二帧再自动弹出多选框，确保窗口已在屏幕就位
+        self.frames_rendered += 1;
+        if self.auto_pick_pending && self.frames_rendered >= 2 {
+            self.auto_pick_pending = false;
+            self.pick_files();
+        }
     }
 }
 

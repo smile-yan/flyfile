@@ -287,22 +287,21 @@ pub async fn run_supervisor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use crate::server::SharedFile;
+
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flyfile-sup-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn toggling_lan_binds_and_releases_port() {
-        let dir = std::env::temp_dir().join(format!("flyfile-sup-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_dir("toggle");
         let path = dir.join("a.txt");
         std::fs::write(&path, b"supervisor-ok").unwrap();
-        let state = AppState {
-            files: Arc::new(vec![crate::server::SharedFile {
-                path,
-                name: "a.txt".into(),
-                size: 13,
-                downloads: Arc::new(AtomicU64::new(0)),
-            }]),
-        };
+        let state = AppState::new(vec![SharedFile::from_path(&path).unwrap()]);
 
         let (controller, config_rx, status) = Controller::new(ShareConfig {
             lan: true,
@@ -327,24 +326,83 @@ mod tests {
             .unwrap();
         assert_ne!(addr.port(), 0);
         let host_port = format!("127.0.0.1:{}", addr.port());
-        let body = reqwest_get(&host_port).await;
+        let body = reqwest_get(&host_port, "/download/0").await;
         assert_eq!(body, "supervisor-ok");
         assert!(controller.status().lan_active);
 
         // 关闭局域网分享后端口应释放
         controller.set_lan(false);
         wait_until(|| !controller.status().lan_active).await;
-        assert!(reqwest_get(&host_port).await.is_empty());
+        assert!(reqwest_get(&host_port, "/download/0").await.is_empty());
 
         // 重新开启后使用同一端口恢复服务
         controller.set_lan(true);
         wait_until(|| controller.status().lan_active).await;
-        let body = reqwest_get(&host_port).await;
+        let body = reqwest_get(&host_port, "/download/0").await;
         assert_eq!(body, "supervisor-ok");
 
         let _ = stop_tx.send(true);
         handle.await.unwrap().unwrap();
         assert!(!controller.status().lan_active);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serves_files_added_at_runtime_without_restart() {
+        let dir = test_dir("dynamic");
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&first, b"first-payload").unwrap();
+        std::fs::write(&second, b"second-payload").unwrap();
+
+        let state = AppState::new(Vec::new());
+        let (controller, config_rx, status) = Controller::new(ShareConfig {
+            lan: true,
+            public: false,
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_supervisor(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            state.clone(),
+            config_rx,
+            status,
+            ready_tx,
+            stop_rx,
+        ));
+
+        let addr = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let host_port = format!("127.0.0.1:{}", addr.port());
+
+        // 启动时未选择文件：首页提示等待，下载返回 404 空响应
+        assert!(
+            reqwest_get(&host_port, "/")
+                .await
+                .contains("暂未选择共享文件")
+        );
+        assert!(reqwest_get(&host_port, "/download/0").await.is_empty());
+
+        // 运行中追加多个文件，无需重启或切换开关即可下载
+        let outcome = state.add_paths(&[first, second]);
+        assert_eq!(outcome.added, 2);
+        assert_eq!(
+            reqwest_get(&host_port, "/download/0").await,
+            "first-payload"
+        );
+        assert_eq!(
+            reqwest_get(&host_port, "/download/1").await,
+            "second-payload"
+        );
+        assert!(controller.status().lan_active);
+
+        let _ = stop_tx.send(true);
+        handle.await.unwrap().unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -359,7 +417,7 @@ mod tests {
         panic!("condition not met before timeout");
     }
 
-    async fn reqwest_get(host_port: &str) -> String {
+    async fn reqwest_get(host_port: &str, path: &str) -> String {
         // 使用裸 TCP 发送最小 HTTP/1.0 请求，避免引入额外 HTTP 客户端依赖
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let Ok(Ok(mut stream)) = tokio::time::timeout(
@@ -370,7 +428,7 @@ mod tests {
         else {
             return String::new();
         };
-        let req = "GET /download/0 HTTP/1.0\r\nHost: localhost\r\n\r\n";
+        let req = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
         if stream.write_all(req.as_bytes()).await.is_err() {
             return String::new();
         }

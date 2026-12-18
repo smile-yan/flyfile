@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use clap::Parser;
 
 use crate::server::SharedFile;
@@ -15,8 +15,8 @@ use crate::supervisor::ShareConfig;
     about = "同时支持局域网与公网的二维码文件共享（手机扫码即可下载）"
 )]
 pub struct Cli {
-    /// 要共享的文件路径（支持传入多个文件）
-    #[arg(required = true, value_name = "FILE")]
+    /// 要共享的文件路径（支持传入多个文件；留空则在弹窗中选择）
+    #[arg(value_name = "FILE")]
     pub files: Vec<PathBuf>,
 
     /// HTTP 服务端口（若被占用则自动选择可用端口）
@@ -55,35 +55,30 @@ impl Cli {
 
 /// 校验共享路径并读取文件元数据
 pub fn validate_files(paths: &[PathBuf]) -> Result<Vec<SharedFile>> {
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let metadata =
-            std::fs::metadata(path).with_context(|| format!("无法访问文件: {}", path.display()))?;
-        if !metadata.is_file() {
-            bail!("不支持共享目录或非普通文件: {}", path.display());
-        }
-        let canonical = path
-            .canonicalize()
-            .with_context(|| format!("无法解析文件路径: {}", path.display()))?;
-        let name = canonical
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "download".to_string());
-
-        files.push(SharedFile {
-            path: canonical,
-            name,
-            size: metadata.len(),
-            downloads: Default::default(),
-        });
-    }
-    Ok(files)
+    paths
+        .iter()
+        .map(|path| SharedFile::from_path(path))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn allows_empty_files_and_parses_multiple_files() {
+        let cli = Cli::try_parse_from(["flyfile"]).unwrap();
+        assert!(cli.files.is_empty());
+
+        let cli = Cli::try_parse_from(["flyfile", "--tunnel", "a.pdf", "b.zip"]).unwrap();
+        assert_eq!(
+            cli.files,
+            vec![PathBuf::from("a.pdf"), PathBuf::from("b.zip")]
+        );
+        assert!(cli.initial_config().lan);
+        assert!(cli.initial_config().public);
+    }
 
     #[test]
     fn rejects_missing_and_directory_paths() {

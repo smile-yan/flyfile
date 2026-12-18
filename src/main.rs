@@ -5,8 +5,6 @@ mod server;
 mod supervisor;
 mod tunnel;
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::sync::watch;
@@ -28,9 +26,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let files = cli::validate_files(&cli.files)?;
-    let state = AppState {
-        files: Arc::new(files),
-    };
+    let state = AppState::new(files);
     let initial_cfg = cli.initial_config();
 
     let (controller, config_rx, _) = Controller::new(initial_cfg);
@@ -67,9 +63,14 @@ fn main() -> Result<()> {
         .context("服务启动通道意外关闭")?
         .map_err(|err| anyhow::anyhow!(err))?;
 
-    println!("FlyFile 已启动，待共享 {} 个文件", state.files.len());
-    for file in state.files.iter() {
-        println!("  - {} ({})", file.name, server::human_size(file.size));
+    let initial_files = state.snapshot();
+    if initial_files.is_empty() {
+        println!("FlyFile 已启动，请在弹窗中选择要共享的文件（支持多选或拖入文件）");
+    } else {
+        println!("FlyFile 已启动，待共享 {} 个文件", initial_files.len());
+        for file in &initial_files {
+            println!("  - {} ({})", file.name, server::human_size(file.size));
+        }
     }
     if initial_cfg.lan {
         println!("局域网分享: 已开启（监听 http://{ready_addr}）");
