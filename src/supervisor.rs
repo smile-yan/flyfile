@@ -1,0 +1,386 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::sync::watch;
+
+use crate::net;
+use crate::server::{AppState, build_router};
+use crate::tunnel::{TunnelStatus, run_generation};
+
+/// 局域网与公网分享开关（两者相互独立，可同时开启）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareConfig {
+    pub lan: bool,
+    pub public: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareStatus {
+    pub lan_active: bool,
+    pub lan_url: Option<String>,
+    pub public: TunnelStatus,
+    pub listen_error: Option<String>,
+}
+
+impl ShareStatus {
+    fn stopped() -> Self {
+        Self {
+            lan_active: false,
+            lan_url: None,
+            public: TunnelStatus::Disabled,
+            listen_error: None,
+        }
+    }
+}
+
+pub type SharedStatus = Arc<Mutex<ShareStatus>>;
+
+/// GUI 侧控制器：修改开关并读取实时运行状态
+#[derive(Clone)]
+pub struct Controller {
+    config_tx: watch::Sender<ShareConfig>,
+    status: SharedStatus,
+}
+
+impl Controller {
+    pub fn new(initial: ShareConfig) -> (Self, watch::Receiver<ShareConfig>, SharedStatus) {
+        let (config_tx, config_rx) = watch::channel(initial);
+        let status = Arc::new(Mutex::new(ShareStatus {
+            public: if initial.public {
+                TunnelStatus::Starting
+            } else {
+                TunnelStatus::Disabled
+            },
+            ..ShareStatus::stopped()
+        }));
+        (
+            Self {
+                config_tx,
+                status: status.clone(),
+            },
+            config_rx,
+            status,
+        )
+    }
+
+    pub fn config(&self) -> ShareConfig {
+        *self.config_tx.borrow()
+    }
+
+    pub fn set_lan(&self, enabled: bool) {
+        let mut cfg = self.config();
+        if cfg.lan != enabled {
+            cfg.lan = enabled;
+            let _ = self.config_tx.send(cfg);
+        }
+    }
+
+    pub fn set_public(&self, enabled: bool) {
+        let mut cfg = self.config();
+        if cfg.public != enabled {
+            cfg.public = enabled;
+            let _ = self.config_tx.send(cfg);
+        }
+    }
+
+    pub fn retry_public(&self) {
+        let cfg = self.config();
+        if cfg.public {
+            // 先关闭再开启，触发隧道代际重启
+            let _ = self.config_tx.send(ShareConfig {
+                public: false,
+                ..cfg
+            });
+        }
+        let _ = self.config_tx.send(ShareConfig {
+            public: true,
+            ..cfg
+        });
+    }
+
+    pub fn status_handle(&self) -> SharedStatus {
+        self.status.clone()
+    }
+
+    pub fn status(&self) -> ShareStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| ShareStatus {
+                listen_error: Some("状态锁已损坏".to_string()),
+                ..ShareStatus::stopped()
+            })
+    }
+}
+
+fn write_status(status: &SharedStatus, next: ShareStatus) {
+    if let Ok(mut guard) = status.lock() {
+        *guard = next;
+    }
+}
+
+/// 后台调度循环：根据开关状态维护本地 HTTP 监听与 Cloudflare 隧道
+pub async fn run_supervisor(
+    bind: IpAddr,
+    preferred_port: u16,
+    state: AppState,
+    mut config_rx: watch::Receiver<ShareConfig>,
+    status: SharedStatus,
+    ready_tx: std::sync::mpsc::Sender<Result<SocketAddr, String>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut ready_tx = Some(ready_tx);
+    let mut actual_port: Option<u16> = None;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let cfg = *config_rx.borrow();
+
+        // 两者均关闭：完全释放本地监听端口
+        if !cfg.lan && !cfg.public {
+            write_status(&status, ShareStatus::stopped());
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)));
+            }
+            tokio::select! {
+                _ = config_rx.changed() => continue,
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+
+        // 局域网关闭但公网开启时，仅监听回环地址，禁止局域网直连
+        let bind_ip = if cfg.lan {
+            bind
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let port = actual_port.unwrap_or(preferred_port);
+        let (listener, addr) = match net::bind_listener(bind_ip, port).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                write_status(
+                    &status,
+                    ShareStatus {
+                        listen_error: Some(msg.clone()),
+                        ..ShareStatus::stopped()
+                    },
+                );
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(msg));
+                }
+                tokio::select! {
+                    _ = config_rx.changed() => continue,
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+        };
+
+        actual_port = Some(addr.port());
+        if addr.port() != preferred_port && preferred_port != 0 {
+            eprintln!(
+                "提示: 端口 {preferred_port} 已被占用，已自动切换至端口 {}",
+                addr.port()
+            );
+        }
+
+        let lan_url = if cfg.lan {
+            Some(net::share_url(addr).0)
+        } else {
+            None
+        };
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(addr));
+        }
+
+        write_status(
+            &status,
+            ShareStatus {
+                lan_active: cfg.lan,
+                lan_url,
+                public: if cfg.public {
+                    TunnelStatus::Starting
+                } else {
+                    TunnelStatus::Disabled
+                },
+                listen_error: None,
+            },
+        );
+
+        let (gen_stop_tx, gen_stop_rx) = watch::channel(false);
+        let app = build_router(state.clone());
+        let mut server_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let mut rx = gen_stop_rx;
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
+                })
+                .await
+        });
+
+        let mut tunnel_stop_tx = None;
+        let mut tunnel_task = None;
+        if cfg.public {
+            let (tx, rx) = watch::channel(false);
+            tunnel_stop_tx = Some(tx);
+            let tunnel_status = status.clone();
+            tunnel_task = Some(tokio::spawn(async move {
+                run_generation(
+                    addr.port(),
+                    move |next| {
+                        if let Ok(mut guard) = tunnel_status.lock() {
+                            guard.public = next;
+                        }
+                    },
+                    rx,
+                )
+                .await;
+            }));
+        }
+
+        let mut server_finished = false;
+        tokio::select! {
+            res = &mut server_task => {
+                server_finished = true;
+                if let Err(err) = res && !err.is_cancelled() {
+                    eprintln!("HTTP 服务任务异常退出: {err}");
+                }
+            }
+            _ = config_rx.changed() => {}
+            _ = shutdown_rx.changed() => {}
+        }
+
+        let stopping = *shutdown_rx.borrow();
+        let _ = gen_stop_tx.send(true);
+        if let Some(tx) = tunnel_stop_tx {
+            let _ = tx.send(true);
+        }
+
+        // 给进行中的请求最多 800ms 优雅结束；若超时则终止任务并等待端口真正释放
+        if !server_finished
+            && tokio::time::timeout(Duration::from_millis(800), &mut server_task)
+                .await
+                .is_err()
+        {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+        if let Some(task) = tunnel_task {
+            let _ = task.await;
+        }
+
+        if stopping {
+            break;
+        }
+    }
+
+    write_status(&status, ShareStatus::stopped());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn toggling_lan_binds_and_releases_port() {
+        let dir = std::env::temp_dir().join(format!("flyfile-sup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"supervisor-ok").unwrap();
+        let state = AppState {
+            files: Arc::new(vec![crate::server::SharedFile {
+                path,
+                name: "a.txt".into(),
+                size: 13,
+                downloads: Arc::new(AtomicU64::new(0)),
+            }]),
+        };
+
+        let (controller, config_rx, status) = Controller::new(ShareConfig {
+            lan: true,
+            public: false,
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_supervisor(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            state,
+            config_rx,
+            status,
+            ready_tx,
+            stop_rx,
+        ));
+
+        let addr = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_ne!(addr.port(), 0);
+        let host_port = format!("127.0.0.1:{}", addr.port());
+        let body = reqwest_get(&host_port).await;
+        assert_eq!(body, "supervisor-ok");
+        assert!(controller.status().lan_active);
+
+        // 关闭局域网分享后端口应释放
+        controller.set_lan(false);
+        wait_until(|| !controller.status().lan_active).await;
+        assert!(reqwest_get(&host_port).await.is_empty());
+
+        // 重新开启后使用同一端口恢复服务
+        controller.set_lan(true);
+        wait_until(|| controller.status().lan_active).await;
+        let body = reqwest_get(&host_port).await;
+        assert_eq!(body, "supervisor-ok");
+
+        let _ = stop_tx.send(true);
+        handle.await.unwrap().unwrap();
+        assert!(!controller.status().lan_active);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn wait_until(mut pred: impl FnMut() -> bool) {
+        for _ in 0..50 {
+            if pred() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met before timeout");
+    }
+
+    async fn reqwest_get(host_port: &str) -> String {
+        // 使用裸 TCP 发送最小 HTTP/1.0 请求，避免引入额外 HTTP 客户端依赖
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(Ok(mut stream)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(host_port),
+        )
+        .await
+        else {
+            return String::new();
+        };
+        let req = "GET /download/0 HTTP/1.0\r\nHost: localhost\r\n\r\n";
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_millis(500), stream.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf)
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or("")
+            .to_string()
+    }
+}

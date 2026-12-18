@@ -1,0 +1,84 @@
+mod cli;
+mod gui;
+mod net;
+mod server;
+mod supervisor;
+mod tunnel;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tokio::sync::watch;
+
+use crate::cli::Cli;
+use crate::server::AppState;
+use crate::supervisor::{Controller, run_supervisor};
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let files = cli::validate_files(&cli.files)?;
+    let state = AppState {
+        files: Arc::new(files),
+    };
+    let initial_cfg = cli.initial_config();
+
+    let (controller, config_rx, _) = Controller::new(initial_cfg);
+    let server_controller = controller.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let bind = cli.bind;
+    let preferred_port = cli.port;
+    let server_state = state.clone();
+
+    let server_thread = std::thread::Builder::new()
+        .name("flyfile-supervisor".to_string())
+        .spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("创建 Tokio 运行时失败")?;
+
+            runtime.block_on(run_supervisor(
+                bind,
+                preferred_port,
+                server_state,
+                config_rx,
+                server_controller.status_handle(),
+                ready_tx,
+                stop_rx,
+            ))
+        })
+        .context("启动后台服务线程失败")?;
+
+    let ready_addr = ready_rx
+        .recv()
+        .context("服务启动通道意外关闭")?
+        .map_err(|err| anyhow::anyhow!(err))?;
+
+    println!("FlyFile 已启动，待共享 {} 个文件", state.files.len());
+    for file in state.files.iter() {
+        println!("  - {} ({})", file.name, server::human_size(file.size));
+    }
+    if initial_cfg.lan {
+        println!("局域网分享: 已开启（监听 http://{ready_addr}）");
+    }
+    if initial_cfg.public {
+        println!("公网分享: 已开启（Cloudflare 隧道建立后弹窗将显示公网二维码）");
+    }
+    println!("可在弹窗顶部随时独立开启/关闭局域网与公网分享，关闭弹窗即退出程序。\n");
+
+    // macOS 要求 GUI 事件循环运行在主线程
+    let gui_result = gui::run(controller, state);
+
+    // 窗口关闭后停止调度循环，等待本地端口与隧道进程释放
+    let _ = stop_tx.send(true);
+    match server_thread.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => eprintln!("后台服务退出时发生错误: {err:#}"),
+        Err(_) => eprintln!("后台服务线程异常终止"),
+    }
+
+    gui_result
+}

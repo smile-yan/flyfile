@@ -1,0 +1,25 @@
+[package]
+name = "flyfile"
+version = "0.1.0"
+edition = "2024"
+description = "Share files over LAN with a QR code popup"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+local-ip-address = "0.6"
+mime_guess = "2.0"
+percent-encoding = "2.3"
+qrcode = { version = "0.14", default-features = false }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "fs", "sync", "macros", "time", "process", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
