@@ -145,33 +145,50 @@ impl FlyFileApp {
         }
     }
 
+    /// 标题行：标签与「复制」按钮并排，链接另起一行完整展示（自动换行，避免撑宽窗口）
     fn link_row(&mut self, ui: &mut egui::Ui, key: &'static str, label: &str, url: &str) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(label).strong());
-            ui.add(
-                egui::Label::new(RichText::new(url).monospace().size(13.0))
-                    .selectable(true)
-                    .truncate(),
-            );
             self.copy_button(ui, key, url);
         });
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(RichText::new(url).monospace().size(13.0))
+                .selectable(true)
+                .wrap(),
+        );
     }
 
     fn qr_panel(&self, ui: &mut egui::Ui, size: f32) {
+        const PADDING: f32 = 12.0;
+        let card = size + PADDING * 2.0;
         ui.vertical_centered(|ui| {
-            // 始终使用白底黑码，保证深色模式下手机摄像头也能稳定识别
-            egui::Frame::new()
-                .fill(Color32::WHITE)
-                .corner_radius(14.0)
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    if let Some(texture) = &self.qr_texture {
-                        ui.add(egui::Image::new((texture.id(), egui::vec2(size, size))));
-                    } else {
-                        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-                        ui.colored_label(Color32::BLACK, "二维码生成失败，请手动输入上方链接");
-                    }
-                });
+            // 固定卡片尺寸，使白色卡片刚好包裹二维码并居中
+            ui.allocate_ui_with_layout(
+                egui::vec2(card, card),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    // 始终使用白底黑码，保证深色模式下手机摄像头也能稳定识别
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::same(PADDING as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(size);
+                            ui.set_height(size);
+                            if let Some(texture) = &self.qr_texture {
+                                ui.add(egui::Image::new((texture.id(), egui::vec2(size, size))));
+                            } else {
+                                ui.centered_and_justified(|ui| {
+                                    ui.colored_label(
+                                        Color32::BLACK,
+                                        "二维码生成失败，请手动输入上方链接",
+                                    );
+                                });
+                            }
+                        });
+                },
+            );
         });
     }
 
@@ -316,21 +333,33 @@ impl eframe::App for FlyFileApp {
             } else {
                 ui.add_space(14.0);
                 ui.vertical_centered(|ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.selected_tab == ShareTab::Lan, "局域网二维码")
-                            .clicked()
-                        {
-                            self.select_tab(ShareTab::Lan);
-                        }
-                        ui.add_space(8.0);
-                        if ui
-                            .selectable_label(self.selected_tab == ShareTab::Public, "公网二维码")
-                            .clicked()
-                        {
-                            self.select_tab(ShareTab::Public);
-                        }
-                    });
+                    const GAP: f32 = 8.0;
+                    let total = tab_width(ui, "局域网二维码") + GAP + tab_width(ui, "公网二维码");
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(total, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.selected_tab == ShareTab::Lan,
+                                    "局域网二维码",
+                                )
+                                .clicked()
+                            {
+                                self.select_tab(ShareTab::Lan);
+                            }
+                            ui.add_space(GAP);
+                            if ui
+                                .selectable_label(
+                                    self.selected_tab == ShareTab::Public,
+                                    "公网二维码",
+                                )
+                                .clicked()
+                            {
+                                self.select_tab(ShareTab::Public);
+                            }
+                        },
+                    );
                 });
                 // 切换标签页会立即更新开关配置，重新读取以反映在当帧界面中
                 cfg = self.controller.config();
@@ -478,7 +507,9 @@ impl eframe::App for FlyFileApp {
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.with_layout(
+                                    // 限定行高，避免右侧布局沿纵向撑满滚动区域形成大片空白
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width(), 40.0),
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui.small_button("移除").clicked() {
@@ -591,6 +622,17 @@ impl eframe::App for FlyFileApp {
             self.pick_files();
         }
     }
+}
+
+/// 估算单个可选标签按钮的宽度，用于将标签行整体居中
+fn tab_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 /// 将系统 CJK 字体追加为回退字体，保证中文文件名与界面文本正常显示
