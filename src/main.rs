@@ -80,7 +80,9 @@ fn main() -> Result<()> {
     if initial_cfg.public {
         println!("公网分享: 已开启（Cloudflare 隧道建立后弹窗将显示公网二维码）");
     }
-    println!("可在弹窗顶部随时独立开启/关闭局域网与公网分享，关闭弹窗即退出程序。\n");
+    println!(
+        "默认展示局域网二维码，点击「公网二维码」标签页可按需开启公网隧道，关闭弹窗即退出程序。\n"
+    );
 
     // macOS 要求 GUI 事件循环运行在主线程
     let gui_result = gui::run(controller, state);

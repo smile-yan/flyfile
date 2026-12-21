@@ -20,14 +20,14 @@ pub struct Cli {
     pub files: Vec<PathBuf>,
 
     /// HTTP 服务端口（若被占用则自动选择可用端口）
-    #[arg(short, long, default_value_t = 8080, value_name = "PORT")]
+    #[arg(short, long, default_value_t = 9236, value_name = "PORT")]
     pub port: u16,
 
     /// 局域网模式绑定地址（默认 0.0.0.0 允许局域网设备访问）
     #[arg(short, long, default_value = "0.0.0.0", value_name = "IP")]
     pub bind: IpAddr,
 
-    /// 启动时同时开启公网隧道（需安装 cloudflared，运行中可在弹窗内独立开关）
+    /// 启动时同时开启公网隧道（需安装 cloudflared；默认也可在弹窗中点击「公网二维码」标签页按需开启）
     #[arg(short, long)]
     pub tunnel: bool,
 
@@ -70,6 +70,7 @@ mod tests {
     fn allows_empty_files_and_parses_multiple_files() {
         let cli = Cli::try_parse_from(["flyfile"]).unwrap();
         assert!(cli.files.is_empty());
+        assert_eq!(cli.port, 9236);
 
         let cli = Cli::try_parse_from(["flyfile", "--tunnel", "a.pdf", "b.zip"]).unwrap();
         assert_eq!(

@@ -121,6 +121,25 @@ fn write_status(status: &SharedStatus, next: ShareStatus) {
     }
 }
 
+fn update_status(status: &SharedStatus, f: impl FnOnce(&mut ShareStatus)) {
+    if let Ok(mut guard) = status.lock() {
+        f(&mut guard);
+    }
+}
+
+struct TunnelHandle {
+    port: u16,
+    stop_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn stop_tunnel(handle: &mut Option<TunnelHandle>) {
+    if let Some(handle) = handle.take() {
+        let _ = handle.stop_tx.send(true);
+        let _ = handle.task.await;
+    }
+}
+
 /// 后台调度循环：根据开关状态维护本地 HTTP 监听与 Cloudflare 隧道
 pub async fn run_supervisor(
     bind: IpAddr,
@@ -133,6 +152,7 @@ pub async fn run_supervisor(
 ) -> Result<()> {
     let mut ready_tx = Some(ready_tx);
     let mut actual_port: Option<u16> = None;
+    let mut tunnel: Option<TunnelHandle> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -142,6 +162,7 @@ pub async fn run_supervisor(
 
         // 两者均关闭：完全释放本地监听端口
         if !cfg.lan && !cfg.public {
+            stop_tunnel(&mut tunnel).await;
             write_status(&status, ShareStatus::stopped());
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)));
@@ -162,6 +183,7 @@ pub async fn run_supervisor(
         let (listener, addr) = match net::bind_listener(bind_ip, port).await {
             Ok(ok) => ok,
             Err(err) => {
+                stop_tunnel(&mut tunnel).await;
                 let msg = format!("{err:#}");
                 write_status(
                     &status,
@@ -197,19 +219,43 @@ pub async fn run_supervisor(
             let _ = tx.send(Ok(addr));
         }
 
-        write_status(
-            &status,
-            ShareStatus {
-                lan_active: cfg.lan,
-                lan_url,
-                public: if cfg.public {
-                    TunnelStatus::Starting
-                } else {
-                    TunnelStatus::Disabled
-                },
-                listen_error: None,
-            },
-        );
+        update_status(&status, |s| {
+            s.lan_active = cfg.lan;
+            s.lan_url = lan_url;
+            s.listen_error = None;
+        });
+
+        // 维护公网隧道：只要仍需要公网且目标端口未变，就复用已有隧道与链接，
+        // 不再因局域网开关或标签页切换而重建，避免每次点击都生成新的公网地址
+        if cfg.public {
+            let reusable = tunnel
+                .as_ref()
+                .is_some_and(|h| h.port == addr.port() && !h.task.is_finished());
+            if !reusable {
+                stop_tunnel(&mut tunnel).await;
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let tunnel_status = status.clone();
+                let tunnel_port = addr.port();
+                let task = tokio::spawn(async move {
+                    run_generation(
+                        tunnel_port,
+                        move |next| {
+                            update_status(&tunnel_status, |s| s.public = next);
+                        },
+                        stop_rx,
+                    )
+                    .await;
+                });
+                tunnel = Some(TunnelHandle {
+                    port: addr.port(),
+                    stop_tx,
+                    task,
+                });
+            }
+        } else {
+            stop_tunnel(&mut tunnel).await;
+            update_status(&status, |s| s.public = TunnelStatus::Disabled);
+        }
 
         let (gen_stop_tx, gen_stop_rx) = watch::channel(false);
         let app = build_router(state.clone());
@@ -223,26 +269,6 @@ pub async fn run_supervisor(
                 })
                 .await
         });
-
-        let mut tunnel_stop_tx = None;
-        let mut tunnel_task = None;
-        if cfg.public {
-            let (tx, rx) = watch::channel(false);
-            tunnel_stop_tx = Some(tx);
-            let tunnel_status = status.clone();
-            tunnel_task = Some(tokio::spawn(async move {
-                run_generation(
-                    addr.port(),
-                    move |next| {
-                        if let Ok(mut guard) = tunnel_status.lock() {
-                            guard.public = next;
-                        }
-                    },
-                    rx,
-                )
-                .await;
-            }));
-        }
 
         let mut server_finished = false;
         tokio::select! {
@@ -258,9 +284,6 @@ pub async fn run_supervisor(
 
         let stopping = *shutdown_rx.borrow();
         let _ = gen_stop_tx.send(true);
-        if let Some(tx) = tunnel_stop_tx {
-            let _ = tx.send(true);
-        }
 
         // 给进行中的请求最多 800ms 优雅结束；若超时则终止任务并等待端口真正释放
         if !server_finished
@@ -271,15 +294,13 @@ pub async fn run_supervisor(
             server_task.abort();
             let _ = server_task.await;
         }
-        if let Some(task) = tunnel_task {
-            let _ = task.await;
-        }
 
         if stopping {
             break;
         }
     }
 
+    stop_tunnel(&mut tunnel).await;
     write_status(&status, ShareStatus::stopped());
     Ok(())
 }

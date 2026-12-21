@@ -10,6 +10,10 @@ use tokio::sync::mpsc;
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCHDOG_GRACE: Duration = Duration::from_secs(3);
 
+/// 单条公网链接的有效期：到期后自动重建隧道并生成新地址，
+/// 有效期内切换标签页或再次点击“公网二维码”都会复用同一条隧道与链接。
+pub const PUBLIC_LINK_TTL: Duration = Duration::from_secs(30 * 60);
+
 /// 公网隧道状态，供 GUI 线程低频轮询刷新
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelStatus {
@@ -109,6 +113,11 @@ impl Tunnel {
 
     pub async fn shutdown(mut self) {
         self.close_lifeline_and_wait().await;
+    }
+
+    /// 等待隧道子进程退出（用于实时感知 cloudflared 异常退出，而不是长期展示失效链接）
+    async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
     }
 
     async fn close_lifeline_and_wait(&mut self) {
@@ -258,7 +267,10 @@ pub fn extract_public_url(line: &str) -> Option<String> {
     None
 }
 
-/// 在后台运行一代公网隧道；收到停止信号或发送端关闭时立即终止 cloudflared
+/// 在后台运行公网隧道；收到停止信号或发送端关闭时立即终止 cloudflared。
+///
+/// 单条链接在 [`PUBLIC_LINK_TTL`] 内保持有效，到期后自动重建下一代隧道；
+/// 若 cloudflared 异常退出，则上报失败状态，交由界面提示重试。
 pub async fn run_generation<F>(
     local_port: u16,
     on_status: F,
@@ -266,37 +278,72 @@ pub async fn run_generation<F>(
 ) where
     F: Fn(TunnelStatus) + Send + Sync,
 {
-    if *stop_rx.borrow() {
-        return;
+    enum WaitOutcome {
+        Stop,
+        Expired,
+        Exited(std::io::Result<std::process::ExitStatus>),
     }
-    on_status(TunnelStatus::Starting);
 
-    let start_fut = Tunnel::start(local_port);
-    tokio::pin!(start_fut);
-
-    let tunnel = tokio::select! {
-        res = &mut start_fut => match res {
-            Ok(tunnel) => tunnel,
-            Err(err) => {
-                on_status(TunnelStatus::Failed(format!("{err:#}")));
-                return;
-            }
-        },
-        _ = stop_rx.changed() => {
-            // start_fut 被丢弃，Tunnel 的 Drop 会关闭 lifeline，看门狗自动清理 cloudflared
+    loop {
+        if *stop_rx.borrow() {
             return;
         }
-    };
+        on_status(TunnelStatus::Starting);
 
-    if *stop_rx.borrow() {
-        tunnel.shutdown().await;
-        return;
+        let start_fut = Tunnel::start(local_port);
+        tokio::pin!(start_fut);
+
+        let mut tunnel = tokio::select! {
+            res = &mut start_fut => match res {
+                Ok(tunnel) => tunnel,
+                Err(err) => {
+                    on_status(TunnelStatus::Failed(format!("{err:#}")));
+                    return;
+                }
+            },
+            _ = stop_rx.changed() => {
+                // start_fut 被丢弃，Tunnel 的 Drop 会关闭 lifeline，看门狗自动清理 cloudflared
+                return;
+            }
+        };
+
+        if *stop_rx.borrow() {
+            tunnel.shutdown().await;
+            return;
+        }
+
+        on_status(TunnelStatus::Ready(tunnel.url.clone()));
+
+        let expires_at = tokio::time::Instant::now() + PUBLIC_LINK_TTL;
+        let outcome = tokio::select! {
+            _ = stop_rx.changed() => WaitOutcome::Stop,
+            _ = tokio::time::sleep_until(expires_at) => WaitOutcome::Expired,
+            exit = tunnel.wait_exit() => WaitOutcome::Exited(exit),
+        };
+
+        match outcome {
+            WaitOutcome::Stop => {
+                tunnel.shutdown().await;
+                return;
+            }
+            WaitOutcome::Expired => {
+                // 有效期结束：终止旧隧道后立即重建，新链接会在就绪后通知界面刷新
+                tunnel.shutdown().await;
+            }
+            WaitOutcome::Exited(status) => {
+                let detail = match status {
+                    Ok(status) => format!("退出状态: {status}"),
+                    Err(err) => format!("等待进程失败: {err}"),
+                };
+                on_status(TunnelStatus::Failed(format!(
+                    "公网隧道进程已退出（{detail}），请重试"
+                )));
+                // 看门狗进程已退出，丢弃 Tunnel 会关闭 lifeline 并触发看门狗侧清理逻辑
+                drop(tunnel);
+                return;
+            }
+        }
     }
-
-    on_status(TunnelStatus::Ready(tunnel.url.clone()));
-
-    let _ = stop_rx.changed().await;
-    tunnel.shutdown().await;
 }
 
 #[cfg(test)]

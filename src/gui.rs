@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichTex
 
 use crate::server::{AppState, human_size};
 use crate::supervisor::Controller;
-use crate::tunnel::TunnelStatus;
+use crate::tunnel::{PUBLIC_LINK_TTL, TunnelStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShareTab {
@@ -20,8 +20,8 @@ pub fn run(controller: Controller, state: AppState) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FlyFile · 文件共享")
-            .with_inner_size([440.0, 740.0])
-            .with_min_inner_size([360.0, 560.0])
+            .with_inner_size([440.0, 650.0])
+            .with_min_inner_size([360.0, 540.0])
             .with_icon(icon),
         ..Default::default()
     };
@@ -40,7 +40,6 @@ struct FlyFileApp {
     controller: Controller,
     state: AppState,
     selected_tab: ShareTab,
-    user_picked_tab: bool,
     qr_texture: Option<TextureHandle>,
     qr_url: Option<String>,
     copied_key: Option<(&'static str, Instant)>,
@@ -57,18 +56,34 @@ impl FlyFileApp {
         Self {
             controller,
             state,
-            selected_tab: if cfg.lan || !cfg.public {
-                ShareTab::Lan
-            } else {
+            selected_tab: if cfg.public {
                 ShareTab::Public
+            } else {
+                ShareTab::Lan
             },
-            user_picked_tab: false,
             qr_texture: None,
             qr_url: None,
             copied_key: None,
             frames_rendered: 0,
             auto_pick_pending,
             notice: None,
+        }
+    }
+
+    /// 切换标签页：仅切换界面展示；公网隧道首次点击「公网二维码」时按需开启，
+    /// 之后在有效期内保持运行并复用同一链接，切回局域网标签页不会关闭或重建公网隧道
+    fn select_tab(&mut self, tab: ShareTab) {
+        if self.selected_tab == tab {
+            return;
+        }
+        self.selected_tab = tab;
+        match tab {
+            ShareTab::Lan => {
+                self.controller.set_lan(true);
+            }
+            ShareTab::Public => {
+                self.controller.set_public(true);
+            }
         }
     }
 
@@ -266,83 +281,20 @@ impl eframe::App for FlyFileApp {
             ));
         }
 
-        let cfg = self.controller.config();
-        let status = self.controller.status();
+        let mut cfg = self.controller.config();
+        let mut status = self.controller.status();
         let files = self.state.snapshot();
-
-        // 公网隧道首次就绪且用户未手动切换过时，自动切到公网二维码
-        if !self.user_picked_tab
-            && matches!(status.public, TunnelStatus::Ready(_))
-            && self.selected_tab != ShareTab::Public
-        {
-            self.selected_tab = ShareTab::Public;
-        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(2.0);
             ui.vertical_centered(|ui| {
                 ui.heading(RichText::new("FlyFile 文件共享").size(21.0));
                 ui.label(
-                    RichText::new("独立控制局域网与公网分享，手机扫码即可下载")
+                    RichText::new("默认局域网扫码直连，需要公网访问时切换到公网二维码")
                         .size(12.5)
                         .weak(),
                 );
             });
-
-            ui.add_space(10.0);
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("局域网分享").strong().size(14.0));
-                            let lan_hint = if status.lan_active {
-                                "同一 Wi-Fi 设备可直连，速度最快"
-                            } else {
-                                "已关闭，局域网设备无法访问"
-                            };
-                            ui.label(RichText::new(lan_hint).size(11.5).weak());
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if toggle_switch(ui, cfg.lan).clicked() {
-                                self.controller.set_lan(!cfg.lan);
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("公网分享").strong().size(14.0));
-                            let (text, color) = match &status.public {
-                                TunnelStatus::Disabled => (
-                                    "未开启 · 开启后生成公网 HTTPS 链接".to_string(),
-                                    ui.visuals().weak_text_color(),
-                                ),
-                                TunnelStatus::Starting => (
-                                    "正在建立 Cloudflare 隧道...".to_string(),
-                                    ui.visuals().hyperlink_color,
-                                ),
-                                TunnelStatus::Ready(_) => (
-                                    "已连接 · 手机使用任意网络均可访问".to_string(),
-                                    Color32::from_rgb(52, 168, 83),
-                                ),
-                                TunnelStatus::Failed(_) => (
-                                    "连接失败 · 点击下方重试".to_string(),
-                                    ui.visuals().error_fg_color,
-                                ),
-                            };
-                            ui.label(RichText::new(text).size(11.5).color(color));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if toggle_switch(ui, cfg.public).clicked() {
-                                self.controller.set_public(!cfg.public);
-                            }
-                        });
-                    });
-                });
 
             if files.is_empty() {
                 self.sync_qr(ctx, None);
@@ -362,105 +314,116 @@ impl eframe::App for FlyFileApp {
                 let remaining = (ui.available_height() - 52.0).max(0.0);
                 ui.allocate_space(egui::vec2(1.0, remaining));
             } else {
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 ui.vertical_centered(|ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(self.selected_tab == ShareTab::Lan, "局域网二维码")
                             .clicked()
                         {
-                            self.selected_tab = ShareTab::Lan;
-                            self.user_picked_tab = true;
+                            self.select_tab(ShareTab::Lan);
                         }
                         ui.add_space(8.0);
                         if ui
                             .selectable_label(self.selected_tab == ShareTab::Public, "公网二维码")
                             .clicked()
                         {
-                            self.selected_tab = ShareTab::Public;
-                            self.user_picked_tab = true;
+                            self.select_tab(ShareTab::Public);
                         }
                     });
                 });
+                // 切换标签页会立即更新开关配置，重新读取以反映在当帧界面中
+                cfg = self.controller.config();
+                status = self.controller.status();
                 ui.add_space(8.0);
 
                 match self.selected_tab {
                     ShareTab::Lan => {
-                        if cfg.lan && status.lan_active {
+                        if status.lan_active {
                             if let Some(url) = status.lan_url.as_deref() {
                                 self.sync_qr(ctx, Some(url));
                                 self.link_row(ui, "lan", "链接", url);
                                 ui.add_space(10.0);
                                 self.qr_panel(ui, 190.0);
                             }
-                        } else if cfg.lan {
-                            self.sync_qr(ctx, None);
-                            self.placeholder(ui, "正在启动局域网服务...", "正在绑定监听端口", None);
                         } else {
                             self.sync_qr(ctx, None);
-                            self.placeholder(
-                                ui,
-                                "局域网分享已关闭",
-                                "开启后，同一 Wi-Fi 下的手机可直接高速下载",
-                                Some(("开启局域网分享", |c| c.set_lan(true))),
-                            );
+                            self.placeholder(ui, "正在启动局域网服务...", "正在绑定监听端口", None);
                         }
                     }
-                    ShareTab::Public => match &status.public {
-                        TunnelStatus::Ready(url) => {
-                            self.sync_qr(ctx, Some(url));
-                            self.link_row(ui, "public", "公网", url);
-                            ui.add_space(10.0);
-                            self.qr_panel(ui, 190.0);
-                        }
-                        TunnelStatus::Starting => {
-                            self.sync_qr(ctx, None);
-                            ui.add_space(28.0);
-                            ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("正在建立 Cloudflare 公网隧道...")
-                                        .size(15.0)
-                                        .strong(),
-                                );
+                    ShareTab::Public => {
+                        // 刚开启公网时状态可能尚未从 Disabled 切换为 Starting，按启动中展示避免闪烁
+                        let public_status =
+                            if cfg.public && matches!(status.public, TunnelStatus::Disabled) {
+                                TunnelStatus::Starting
+                            } else {
+                                status.public.clone()
+                            };
+                        match &public_status {
+                            TunnelStatus::Ready(url) => {
+                                self.sync_qr(ctx, Some(url));
+                                self.link_row(ui, "public", "公网", url);
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("通常需要 5~15 秒，就绪后自动生成公网二维码")
-                                        .size(12.0)
-                                        .weak(),
+                                    RichText::new(format!(
+                                        "链接有效期约 {} 分钟，期间重复进入复用同一地址",
+                                        PUBLIC_LINK_TTL.as_secs() / 60
+                                    ))
+                                    .size(11.5)
+                                    .weak(),
                                 );
-                            });
-                            ui.add_space(28.0);
-                        }
-                        TunnelStatus::Failed(err) => {
-                            self.sync_qr(ctx, None);
-                            ui.add_space(12.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("公网隧道建立失败").size(15.0).strong());
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(err)
-                                        .size(11.5)
-                                        .color(ui.visuals().error_fg_color),
-                                );
+                                ui.add_space(10.0);
+                                self.qr_panel(ui, 190.0);
+                            }
+                            TunnelStatus::Starting => {
+                                self.sync_qr(ctx, None);
+                                ui.add_space(28.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.spinner();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("正在建立 Cloudflare 公网隧道...")
+                                            .size(15.0)
+                                            .strong(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("通常需要 5~15 秒，就绪后自动生成公网二维码")
+                                            .size(12.0)
+                                            .weak(),
+                                    );
+                                });
+                                ui.add_space(28.0);
+                            }
+                            TunnelStatus::Failed(err) => {
+                                self.sync_qr(ctx, None);
                                 ui.add_space(12.0);
-                                if ui.button("重试公网连接").clicked() {
-                                    self.controller.retry_public();
-                                }
-                            });
-                            ui.add_space(12.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("公网隧道建立失败").size(15.0).strong());
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(err)
+                                            .size(11.5)
+                                            .color(ui.visuals().error_fg_color),
+                                    );
+                                    ui.add_space(12.0);
+                                    if ui.button("重试公网连接").clicked() {
+                                        self.controller.retry_public();
+                                    }
+                                });
+                                ui.add_space(12.0);
+                            }
+                            TunnelStatus::Disabled => {
+                                self.sync_qr(ctx, None);
+                                self.placeholder(
+                                    ui,
+                                    "公网分享未开启",
+                                    "点击下方按钮开启公网分享，生成公网 HTTPS 链接",
+                                    Some(("开启公网分享", |c| c.set_public(true))),
+                                );
+                            }
                         }
-                        TunnelStatus::Disabled => {
-                            self.sync_qr(ctx, None);
-                            self.placeholder(
-                                ui,
-                                "公网分享已关闭",
-                                "开启后生成公网 HTTPS 链接，无需同一 Wi-Fi，5G 也能下载",
-                                Some(("开启公网分享", |c| c.set_public(true))),
-                            );
-                        }
-                    },
+                    }
                 }
 
                 if let Some(err) = &status.listen_error {
@@ -628,37 +591,6 @@ impl eframe::App for FlyFileApp {
             self.pick_files();
         }
     }
-}
-
-/// 绘制一个带平滑动画的 iOS 风格开关
-fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let size = egui::vec2(40.0, 22.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let t = ui.ctx().animate_bool(response.id, on);
-
-    let track_color = if on {
-        Color32::from_rgb(52, 199, 89)
-    } else {
-        ui.visuals().widgets.inactive.bg_fill
-    };
-    ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, track_color);
-    ui.painter().rect_stroke(
-        rect,
-        rect.height() / 2.0,
-        ui.visuals().widgets.inactive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-
-    let radius = rect.height() / 2.0 - 2.5;
-    let x = egui::lerp(
-        (rect.left() + radius + 2.0)..=(rect.right() - radius - 2.0),
-        t,
-    );
-    ui.painter()
-        .circle_filled(egui::pos2(x, rect.center().y), radius, Color32::WHITE);
-
-    response
 }
 
 /// 将系统 CJK 字体追加为回退字体，保证中文文件名与界面文本正常显示
