@@ -1,15 +1,18 @@
 use std::path::{Path as FsPath, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::io::ReaderStream;
 
 /// RFC 5987 attr-char：保留 ALPHA / DIGIT / "!#$&+-.^_`|~"，其余字符百分号编码
@@ -182,6 +185,7 @@ async fn index_handler(State(state): State<AppState>) -> Html<String> {
 }
 
 async fn download_handler(
+    method: Method,
     State(state): State<AppState>,
     Path(id): Path<u64>,
 ) -> Result<Response, StatusCode> {
@@ -195,8 +199,6 @@ async fn download_handler(
         .await
         .map(|m| m.len())
         .unwrap_or(file.size);
-
-    file.downloads.fetch_add(1, Ordering::Relaxed);
 
     let mime = mime_guess::from_path(&file.path).first_or_octet_stream();
     let disposition = content_disposition(&file.name);
@@ -212,8 +214,55 @@ async fn download_handler(
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
 
-    let stream = ReaderStream::new(tokio_file);
+    // HEAD 仅用于探测元信息，不产生实际下载，也不计数
+    if method == Method::HEAD {
+        return Ok((StatusCode::OK, headers, Body::empty()).into_response());
+    }
+
+    // 仅在响应完整传输完毕（读到 EOF）时计数，客户端中断不计数
+    let reader = CountingReader::new(tokio_file, file.downloads.clone());
+    let stream = ReaderStream::new(reader);
     Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
+/// 读取到 EOF 时才累加下载计数的包装器；发生读取错误或提前断开会自动放弃计数
+struct CountingReader {
+    inner: tokio::fs::File,
+    counter: Option<Arc<AtomicU64>>,
+}
+
+impl CountingReader {
+    fn new(inner: tokio::fs::File, counter: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            counter: Some(counter),
+        }
+    }
+}
+
+impl AsyncRead for CountingReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &result {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() == before
+                    && let Some(counter) = self.counter.take()
+                {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Poll::Ready(Err(_)) => {
+                self.counter.take();
+            }
+            Poll::Pending => {}
+        }
+        result
+    }
 }
 
 /// 生成兼容中文文件名的 RFC 5987 Content-Disposition 头
@@ -507,8 +556,42 @@ mod tests {
             res.headers()[header::CONTENT_LENGTH],
             b"flyfile-payload".len().to_string()
         );
+        // 尚未读取响应体时不计数
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&bytes[..], b"flyfile-payload");
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+        // HEAD 探测不计入下载次数
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/download/0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+        // 响应体未读完即丢弃（下载中断）不计数
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/download/0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(res);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
 
         // 移除唯一文件后回到空状态，手机页开启自动刷新
