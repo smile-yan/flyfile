@@ -145,11 +145,30 @@ impl FlyFileApp {
         }
     }
 
-    /// 标题行：标签与「复制」按钮并排，链接另起一行完整展示（自动换行，避免撑宽窗口）
-    fn link_row(&mut self, ui: &mut egui::Ui, key: &'static str, label: &str, url: &str) {
+    /// 标题行：标签与「复制」按钮并排，链接另起一行完整展示（自动换行，避免撑宽窗口）；
+    /// `refreshable` 为 true 时在行尾额外展示「刷新」按钮，返回是否被点击
+    fn link_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &'static str,
+        label: &str,
+        url: &str,
+        refreshable: bool,
+    ) -> bool {
+        let mut refresh_clicked = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(label).strong());
             self.copy_button(ui, key, url);
+            if refreshable {
+                ui.add_space(6.0);
+                if ui
+                    .button("刷新")
+                    .on_hover_text("重新建立隧道并生成新的公网链接与二维码")
+                    .clicked()
+                {
+                    refresh_clicked = true;
+                }
+            }
         });
         ui.add_space(2.0);
         ui.add(
@@ -157,6 +176,7 @@ impl FlyFileApp {
                 .selectable(true)
                 .wrap(),
         );
+        refresh_clicked
     }
 
     fn qr_panel(&self, ui: &mut egui::Ui, size: f32) {
@@ -371,7 +391,7 @@ impl eframe::App for FlyFileApp {
                         if status.lan_active {
                             if let Some(url) = status.lan_url.as_deref() {
                                 self.sync_qr(ctx, Some(url));
-                                self.link_row(ui, "lan", "链接", url);
+                                self.link_row(ui, "lan", "链接", url, false);
                                 ui.add_space(10.0);
                                 self.qr_panel(ui, 190.0);
                             }
@@ -391,11 +411,14 @@ impl eframe::App for FlyFileApp {
                         match &public_status {
                             TunnelStatus::Ready(url) => {
                                 self.sync_qr(ctx, Some(url));
-                                self.link_row(ui, "public", "公网", url);
+                                if self.link_row(ui, "public", "公网", url, true) {
+                                    // 触发后台重建隧道，新链接就绪前界面会显示启动中
+                                    self.controller.refresh_public();
+                                }
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "链接有效期约 {} 分钟，期间重复进入复用同一地址",
+                                        "链接有效期约 {} 分钟，到期自动重建；点击「刷新」可立即生成新地址",
                                         PUBLIC_LINK_TTL.as_secs() / 60
                                     ))
                                     .size(11.5)

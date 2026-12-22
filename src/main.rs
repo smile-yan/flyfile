@@ -29,7 +29,7 @@ fn main() -> Result<()> {
     let state = AppState::new(files);
     let initial_cfg = cli.initial_config();
 
-    let (controller, config_rx, _) = Controller::new(initial_cfg);
+    let (controller, config_rx, refresh_rx, _) = Controller::new(initial_cfg);
     let server_controller = controller.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -51,6 +51,7 @@ fn main() -> Result<()> {
                 preferred_port,
                 server_state,
                 config_rx,
+                refresh_rx,
                 server_controller.status_handle(),
                 ready_tx,
                 stop_rx,

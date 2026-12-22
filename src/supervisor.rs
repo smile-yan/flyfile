@@ -41,12 +41,22 @@ pub type SharedStatus = Arc<Mutex<ShareStatus>>;
 #[derive(Clone)]
 pub struct Controller {
     config_tx: watch::Sender<ShareConfig>,
+    /// 公网隧道刷新信号：每次递增都会要求调度循环重建隧道并生成新地址
+    refresh_tx: watch::Sender<u64>,
     status: SharedStatus,
 }
 
 impl Controller {
-    pub fn new(initial: ShareConfig) -> (Self, watch::Receiver<ShareConfig>, SharedStatus) {
+    pub fn new(
+        initial: ShareConfig,
+    ) -> (
+        Self,
+        watch::Receiver<ShareConfig>,
+        watch::Receiver<u64>,
+        SharedStatus,
+    ) {
         let (config_tx, config_rx) = watch::channel(initial);
+        let (refresh_tx, refresh_rx) = watch::channel(0_u64);
         let status = Arc::new(Mutex::new(ShareStatus {
             public: if initial.public {
                 TunnelStatus::Starting
@@ -58,9 +68,11 @@ impl Controller {
         (
             Self {
                 config_tx,
+                refresh_tx,
                 status: status.clone(),
             },
             config_rx,
+            refresh_rx,
             status,
         )
     }
@@ -85,19 +97,16 @@ impl Controller {
         }
     }
 
+    /// 请求立即重建公网隧道并生成新的公网链接与二维码；
+    /// 若当前未开启公网分享，则同时开启
+    pub fn refresh_public(&self) {
+        self.set_public(true);
+        let next = self.refresh_tx.borrow().wrapping_add(1);
+        let _ = self.refresh_tx.send(next);
+    }
+
     pub fn retry_public(&self) {
-        let cfg = self.config();
-        if cfg.public {
-            // 先关闭再开启，触发隧道代际重启
-            let _ = self.config_tx.send(ShareConfig {
-                public: false,
-                ..cfg
-            });
-        }
-        let _ = self.config_tx.send(ShareConfig {
-            public: true,
-            ..cfg
-        });
+        self.refresh_public();
     }
 
     pub fn status_handle(&self) -> SharedStatus {
@@ -133,6 +142,26 @@ struct TunnelHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
+fn spawn_tunnel(port: u16, status: &SharedStatus) -> TunnelHandle {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let tunnel_status = status.clone();
+    let task = tokio::spawn(async move {
+        run_generation(
+            port,
+            move |next| {
+                update_status(&tunnel_status, |s| s.public = next);
+            },
+            stop_rx,
+        )
+        .await;
+    });
+    TunnelHandle {
+        port,
+        stop_tx,
+        task,
+    }
+}
+
 async fn stop_tunnel(handle: &mut Option<TunnelHandle>) {
     if let Some(handle) = handle.take() {
         let _ = handle.stop_tx.send(true);
@@ -141,11 +170,13 @@ async fn stop_tunnel(handle: &mut Option<TunnelHandle>) {
 }
 
 /// 后台调度循环：根据开关状态维护本地 HTTP 监听与 Cloudflare 隧道
+#[allow(clippy::too_many_arguments)]
 pub async fn run_supervisor(
     bind: IpAddr,
     preferred_port: u16,
     state: AppState,
     mut config_rx: watch::Receiver<ShareConfig>,
+    mut refresh_rx: watch::Receiver<u64>,
     status: SharedStatus,
     ready_tx: std::sync::mpsc::Sender<Result<SocketAddr, String>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -233,24 +264,7 @@ pub async fn run_supervisor(
                 .is_some_and(|h| h.port == addr.port() && !h.task.is_finished());
             if !reusable {
                 stop_tunnel(&mut tunnel).await;
-                let (stop_tx, stop_rx) = watch::channel(false);
-                let tunnel_status = status.clone();
-                let tunnel_port = addr.port();
-                let task = tokio::spawn(async move {
-                    run_generation(
-                        tunnel_port,
-                        move |next| {
-                            update_status(&tunnel_status, |s| s.public = next);
-                        },
-                        stop_rx,
-                    )
-                    .await;
-                });
-                tunnel = Some(TunnelHandle {
-                    port: addr.port(),
-                    stop_tx,
-                    task,
-                });
+                tunnel = Some(spawn_tunnel(addr.port(), &status));
             }
         } else {
             stop_tunnel(&mut tunnel).await;
@@ -271,15 +285,27 @@ pub async fn run_supervisor(
         });
 
         let mut server_finished = false;
-        tokio::select! {
-            res = &mut server_task => {
-                server_finished = true;
-                if let Err(err) = res && !err.is_cancelled() {
-                    eprintln!("HTTP 服务任务异常退出: {err}");
+        loop {
+            tokio::select! {
+                res = &mut server_task => {
+                    server_finished = true;
+                    if let Err(err) = res && !err.is_cancelled() {
+                        eprintln!("HTTP 服务任务异常退出: {err}");
+                    }
+                    break;
+                }
+                _ = config_rx.changed() => break,
+                _ = shutdown_rx.changed() => break,
+                _ = refresh_rx.changed() => {
+                    // 刷新公网二维码：只重建公网隧道并生成新地址，
+                    // 不重启本地 HTTP 服务，避免打断正在进行的下载
+                    if config_rx.borrow().public {
+                        stop_tunnel(&mut tunnel).await;
+                        update_status(&status, |s| s.public = TunnelStatus::Starting);
+                        tunnel = Some(spawn_tunnel(addr.port(), &status));
+                    }
                 }
             }
-            _ = config_rx.changed() => {}
-            _ = shutdown_rx.changed() => {}
         }
 
         let stopping = *shutdown_rx.borrow();
@@ -324,7 +350,7 @@ mod tests {
         std::fs::write(&path, b"supervisor-ok").unwrap();
         let state = AppState::new(vec![SharedFile::from_path(&path).unwrap()]);
 
-        let (controller, config_rx, status) = Controller::new(ShareConfig {
+        let (controller, config_rx, refresh_rx, status) = Controller::new(ShareConfig {
             lan: true,
             public: false,
         });
@@ -336,6 +362,7 @@ mod tests {
             0,
             state,
             config_rx,
+            refresh_rx,
             status,
             ready_tx,
             stop_rx,
@@ -378,7 +405,7 @@ mod tests {
         std::fs::write(&second, b"second-payload").unwrap();
 
         let state = AppState::new(Vec::new());
-        let (controller, config_rx, status) = Controller::new(ShareConfig {
+        let (controller, config_rx, refresh_rx, status) = Controller::new(ShareConfig {
             lan: true,
             public: false,
         });
@@ -390,6 +417,7 @@ mod tests {
             0,
             state.clone(),
             config_rx,
+            refresh_rx,
             status,
             ready_tx,
             stop_rx,
@@ -426,6 +454,23 @@ mod tests {
         handle.await.unwrap().unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_public_bumps_generation_and_enables_share() {
+        let (controller, _config_rx, mut refresh_rx, _status) = Controller::new(ShareConfig {
+            lan: true,
+            public: false,
+        });
+
+        controller.refresh_public();
+        assert!(controller.config().public);
+        assert!(refresh_rx.has_changed().unwrap());
+        let generation = *refresh_rx.borrow_and_update();
+
+        controller.refresh_public();
+        assert!(refresh_rx.has_changed().unwrap());
+        assert_eq!(*refresh_rx.borrow_and_update(), generation.wrapping_add(1));
     }
 
     async fn wait_until(mut pred: impl FnMut() -> bool) {
